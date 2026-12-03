@@ -7,9 +7,18 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
+use crate::events::{EventStatus, MonitorBus};
 use crate::oauth::{get_origin, OAuthState};
-use crate::tools::{call_tool, list_tools};
+use crate::qaqh_bridge::QaqhBridge;
+
+#[derive(Clone)]
+pub struct McpAppState {
+    pub oauth: OAuthState,
+    pub bridge: QaqhBridge,
+    pub bus: Arc<MonitorBus>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -33,12 +42,19 @@ fn unauthorized_response(state: &OAuthState, headers: &HeaderMap) -> Response {
 }
 
 pub async fn mcp_post(
-    State(state): State<OAuthState>,
+    State(app): State<McpAppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !state.verify_bearer(&headers) {
-        return unauthorized_response(&state, &headers);
+    if !app.oauth.verify_bearer(&headers) {
+        app.bus.push(
+            "mcp",
+            "未授权访问 /mcp",
+            EventStatus::Blocked,
+            "缺少或无效的 Bearer Token，已返回 401",
+            "Returned 401 WWW-Authenticate",
+        );
+        return unauthorized_response(&app.oauth, &headers);
     }
 
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
@@ -52,7 +68,6 @@ pub async fn mcp_post(
         }
     };
 
-    // Notifications (no id) get 202 Accepted
     let Some(id) = req.id else {
         return StatusCode::ACCEPTED.into_response();
     };
@@ -64,17 +79,38 @@ pub async fn mcp_post(
                 .get("protocolVersion")
                 .and_then(|v| v.as_str())
                 .unwrap_or("2025-03-26");
+            app.bus.push(
+                "mcp",
+                "initialize",
+                EventStatus::Info,
+                format!("Gemini 客户端握手 (protocol {client_proto})"),
+                serde_json::to_string_pretty(&req.params).unwrap_or_default(),
+            );
             Ok(json!({
                 "protocolVersion": client_proto,
                 "capabilities": { "tools": {} },
                 "serverInfo": {
                     "name": "local-gemini-mcp",
-                    "version": "0.2.0"
+                    "version": "0.3.0"
                 }
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": list_tools(&state.config) })),
+        "tools/list" => {
+            let tools = app.bridge.list_mcp_tools();
+            app.bus.push(
+                "mcp",
+                "tools/list",
+                EventStatus::Info,
+                format!("同步了 {} 个 QAQHarness 工具", tools.len()),
+                tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            Ok(json!({ "tools": tools }))
+        }
         "tools/call" => {
             let name = req
                 .params
@@ -86,7 +122,7 @@ pub async fn mcp_post(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Ok(call_tool(&state.config, name, &args).await)
+            Ok(app.bridge.call_mcp_tool(name, args).await)
         }
         other => Err((-32601, format!("Method not found: {other}"))),
     };
@@ -107,9 +143,9 @@ pub async fn mcp_post(
     }
 }
 
-pub async fn mcp_other(State(state): State<OAuthState>, headers: HeaderMap) -> Response {
-    if !state.verify_bearer(&headers) {
-        return unauthorized_response(&state, &headers);
+pub async fn mcp_other(State(app): State<McpAppState>, headers: HeaderMap) -> Response {
+    if !app.oauth.verify_bearer(&headers) {
+        return unauthorized_response(&app.oauth, &headers);
     }
     StatusCode::METHOD_NOT_ALLOWED.into_response()
 }

@@ -22,6 +22,10 @@ pub struct CliArgs {
     /// Disable bash execution tool
     #[arg(long)]
     pub no_bash: bool,
+
+    /// Run without cpui desktop window (headless mode)
+    #[arg(long)]
+    pub headless: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

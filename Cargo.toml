@@ -5,11 +5,16 @@ edition = "2021"
 description = "Lightweight local coding-agent MCP server with OAuth 2.1 and native Rustls HTTPS for Gemini App"
 
 [dependencies]
+anyhow = "1"
 axum = "0.8"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+cpui = { git = "https://github.com/DEEIX-AI/cpui.git", rev = "71c1d0e96ba4ad92c22e831e66b476cf7349f4c1" }
 hex = "0.4"
+qaqh-protocol = { path = "D:/QAQHarness/core/crates/qaqh-protocol" }
+qaqh-tool-core = { path = "D:/QAQHarness/core/crates/qaqh-tool-core" }
+qaqh-tools = { path = "D:/QAQHarness/core/crates/qaqh-tools" }
 rand = "0.8"
 rustls = { version = "0.23", features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
