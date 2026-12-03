@@ -1,0 +1,20 @@
+[package]
+name = "local-gemini-mcp"
+version = "0.2.0"
+edition = "2021"
+description = "Lightweight local coding-agent MCP server with OAuth 2.1 and native Rustls HTTPS for Gemini App"
+
+[dependencies]
+axum = "0.8"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+rand = "0.8"
+rustls = { version = "0.23", features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+url = "2"

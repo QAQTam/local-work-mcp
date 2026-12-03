@@ -1,6 +1,6 @@
-# Local Gemini MCP
+# Local Gemini MCP (Rust + Node.js)
 
-为 **Gemini App（Web / Desktop）** 打造的本地轻量级 Coding Agent MCP 服务，内置 **Streamable HTTP** 与 **OAuth 2.1 (PKCE)** 鉴权，并将文件读写与命令执行限制在指定的本地工作目录内。
+为 **Gemini App（Web / Desktop）** 打造的本地轻量级 Coding Agent MCP 服务，内置 **Streamable HTTP**、**OAuth 2.1 (PKCE)** 鉴权与 **原生 Rustls HTTPS**，并将文件读写与 `bash` 执行限制在指定的本地工作目录内。
 
 ## 提供的工具
 - `list_dir`: 列出工作区目录内容
@@ -8,18 +8,22 @@
 - `read_file`: 按行号读取文件（支持 `start_line` / `end_line`）
 - `write_file`: 创建或覆盖文件
 - `edit_file`: 精确字符串替换编辑
-- `exec`: 在工作区目录内执行 Shell 命令（可在 `.mcp-config.json` 中关闭）
+- `bash`: 在工作区目录内执行 Bash 命令（可在 `.mcp-config.json` 中设 `enableBash: false` 或启动时加 `--no-bash` 关闭）
 
-## 快速启动
+## 快速启动（Rust 单文件版，推荐）
 
-1. 启动本地 MCP 服务：
-   ```powershell
-   npm start
-   ```
-   首次启动会自动生成 `.mcp-config.json`，并在终端打印：
-   - **OAuth 客户端 ID**
-   - **OAuth 客户端密钥**
-   - **本地授权密码 (Approval Password)**
+```powershell
+# 编译（首次）
+cargo build --release
+
+# 直接启动（默认读取当前目录 .mcp-config.json）
+.\target\release\local-gemini-mcp.exe
+
+# 临时指定任意项目作为工作区
+.\target\release\local-gemini-mcp.exe --workspace D:\Projects\my-app
+```
+
+> Node.js 基线版仍保留在 `src/*.js`，可用 `npm start` 启动。
 
 2. 暴露公网 HTTPS（绕过 80/443 封锁，推荐 `cloudflared`）：
    ```powershell
