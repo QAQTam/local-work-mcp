@@ -1,0 +1,6 @@
+node_modules/
+.mcp-config.json
+.mcp-tokens.json
+workspace/
+certs/
+target/
