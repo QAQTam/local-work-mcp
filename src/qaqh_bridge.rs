@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use qaqh_protocol::{ExecOutputSource, ExecSessionState};
 use qaqh_tool_core::permission::PermissionLevel;
 use qaqh_tool_core::tool_api::{
@@ -5,8 +6,8 @@ use qaqh_tool_core::tool_api::{
     SandboxMode, SandboxSpec, ToolCallContext, ToolCallSource, ToolError, ToolErrorKind,
     WriteStdinRequest,
 };
-use qaqh_tool_core::v2::NativeToolRegistry;
-use qaqh_tool_core::{ExecProgressSender, ExecSessionId};
+use qaqh_tool_core::v2::{ErrorDetail, ErrorStage, NativeToolRegistry, ToolErrorCode, ToolFailure, V3ToolFailure};
+use qaqh_tool_core::{ExecProgressSender, ExecSessionId, ToolCallOutcome, ToolImage, ToolRisk};
 use qaqh_tools::permission::ToolCategory;
 use qaqh_tools::process::exec_session::capture::ExecOutputWatermark;
 use qaqh_tools::process::exec_session::{
@@ -19,15 +20,40 @@ use qaqh_tools::workspace::registration::build_session_tool_surface;
 use qaqh_tools::workspace::todo::MemoryTodoHost;
 use qaqh_tools::workspace::ToolManager;
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::events::{EventStatus, MonitorBus};
+use crate::config::{AppConfig, CodeMode, CodeModeState, WorkspaceState};
+use crate::events::{EventStatus, MonitorBus, PreviewImage, ToolDescriptor};
+use crate::ptc::{
+    render_ptc_sdk_instructions, PtcEngine, PtcToolDecl, RunFailureKind, RunOptions, RunOutcome,
+    SandboxLimits, ToolHost,
+};
 
 const FILTERED_META_TOOLS: &[&str] = &["ask", "tool_search", "tool_call", "search"];
+const CORE_MCP_TOOLS: &[&str] = &[
+    "get_workspace",
+    "read",
+    "read_image",
+    "edit",
+    "write",
+    "apply_patch",
+    "glob",
+    "grep",
+    "exec_command",
+    "write_stdin",
+];
+const BASH_TOOLS: &[&str] = &["exec_command", "write_stdin"];
+const MCP_IMAGE_MAX_DIMENSION: u32 = 1600;
+const MCP_IMAGE_MAX_BASE64_BYTES: usize = 2 * 1024 * 1024;
+const MCP_EXEC_MODEL_FACE_BUDGET_BYTES: u64 = 64 * 1024;
+const MCP_EXEC_SPILL_TAIL_CHARS: usize = 1024;
+const MCP_WRITE_STDIN_MAX_YIELD_MS: u64 = 45_000;
+const MCP_RUN_CODE_DEFAULT_TIMEOUT_MS: u64 = 25_000;
+const MCP_RUN_CODE_MAX_TIMEOUT_MS: u64 = 45_000;
 
 struct BusExecPublisher {
     bus: Arc<MonitorBus>,
@@ -41,13 +67,9 @@ impl std::fmt::Debug for BusExecPublisher {
 
 impl ExecSessionPublisher for BusExecPublisher {
     fn upsert(&self, view: ExecSessionView) {
-        self.bus.push(
-            "exec_session",
-            format!("PTY/进程 {}", view.id),
-            EventStatus::Running,
-            view.command.clone(),
-            format!("exec_session_id: {}\ncommand: {}", view.id, view.command),
-        );
+        if let Some(call_id) = view.origin_call_id.as_deref() {
+            self.bus.bind_exec_session(call_id, view.id.as_str());
+        }
     }
 
     fn output(
@@ -55,41 +77,138 @@ impl ExecSessionPublisher for BusExecPublisher {
         exec_session_id: &ExecSessionId,
         _start_offset: u64,
         _end_offset: u64,
-        source: ExecOutputSource,
+        _source: ExecOutputSource,
         text: String,
         _watermark: &ExecOutputWatermark,
         _stream_dropped_bytes: u64,
     ) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let preview: String = trimmed.chars().take(120).collect();
-        self.bus.push(
-            "exec_stream",
-            format!("{} ({:?})", exec_session_id.as_str(), source),
-            EventStatus::Info,
-            preview,
-            trimmed.to_string(),
-        );
+        self.bus.append_exec_stream(exec_session_id.as_str(), &text);
     }
 
-    fn finish(&self, view: ExecSessionView, transcript: String, truncated: bool) {
-        let status = match view.state {
-            ExecSessionState::Exited { exit_code: 0 } => EventStatus::Ok,
-            _ => EventStatus::Error,
+    fn finish(&self, view: ExecSessionView, _transcript: String, _truncated: bool) {
+        let exit_msg = match view.state {
+            ExecSessionState::Exited { exit_code } => format!("进程已退出 (exit={exit_code})"),
+            _ => format!("进程状态: {:?}", view.state),
         };
-        let summary = format!(
-            "state={:?}, truncated={truncated}, cmd={}",
-            view.state, view.command
-        );
-        self.bus.push(
-            "exec_session",
-            format!("进程结束 {}", view.id),
-            status,
-            summary,
-            transcript,
-        );
+        self.bus.update_exec_live_line(view.id.as_str(), exit_msg);
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ExecSessionBudget {
+    delivered_bytes: u64,
+    produced_bytes: u64,
+    spilled: bool,
+}
+
+#[derive(Debug, Default)]
+struct McpExecSpillGate {
+    sessions: Mutex<HashMap<String, ExecSessionBudget>>,
+}
+
+impl McpExecSpillGate {
+    fn tail_chars(text: &str, max_chars: usize) -> String {
+        let count = text.chars().count();
+        if count <= max_chars {
+            return text.to_string();
+        }
+        text.chars().skip(count - max_chars).collect()
+    }
+
+    fn apply(&self, result: &mut ExecSessionResult) {
+        let Some(exec_session_id) = result.exec_session_id.clone() else {
+            return;
+        };
+        let is_terminal = !matches!(result.outcome, ToolCallOutcome::Yielded { .. });
+        let frame_bytes = result.output.len() as u64;
+        if frame_bytes == 0 {
+            if is_terminal {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(exec_session_id.as_str());
+            }
+            return;
+        }
+
+        enum Verdict {
+            Direct,
+            Spilled {
+                delivered_bytes: u64,
+                produced_bytes: u64,
+                withheld_bytes: u64,
+            },
+            Suppressed {
+                delivered_bytes: u64,
+                produced_bytes: u64,
+                withheld_bytes: u64,
+            },
+        }
+
+        let verdict = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let budget = sessions.entry(exec_session_id.to_string()).or_default();
+            budget.produced_bytes = budget.produced_bytes.saturating_add(frame_bytes);
+            if budget.spilled {
+                Verdict::Suppressed {
+                    delivered_bytes: budget.delivered_bytes,
+                    produced_bytes: budget.produced_bytes,
+                    withheld_bytes: frame_bytes,
+                }
+            } else if budget.delivered_bytes.saturating_add(frame_bytes)
+                > MCP_EXEC_MODEL_FACE_BUDGET_BYTES
+            {
+                budget.spilled = true;
+                Verdict::Spilled {
+                    delivered_bytes: budget.delivered_bytes,
+                    produced_bytes: budget.produced_bytes,
+                    withheld_bytes: frame_bytes,
+                }
+            } else {
+                budget.delivered_bytes = budget.delivered_bytes.saturating_add(frame_bytes);
+                Verdict::Direct
+            }
+        };
+
+        match verdict {
+            Verdict::Direct => {}
+            Verdict::Spilled {
+                delivered_bytes,
+                produced_bytes,
+                withheld_bytes,
+            } => {
+                let tail = Self::tail_chars(&result.output, MCP_EXEC_SPILL_TAIL_CHARS);
+                result.output = format!(
+                    "[exec 模型面泄洪] 会话 {exec_session_id} 输出累计超过 {} KiB 预算（已投递 {delivered_bytes} B，累计产出 {produced_bytes} B，本次截留 {withheld_bytes} B），后续大流量输出将被抑制。末尾片段：\n{tail}",
+                    MCP_EXEC_MODEL_FACE_BUDGET_BYTES / 1024
+                );
+                result.output_truncated = true;
+                result.omitted_bytes = result.omitted_bytes.saturating_add(withheld_bytes);
+            }
+            Verdict::Suppressed {
+                delivered_bytes,
+                produced_bytes,
+                withheld_bytes,
+            } => {
+                let tail = Self::tail_chars(&result.output, MCP_EXEC_SPILL_TAIL_CHARS / 2);
+                let exit_note = result
+                    .exit_code
+                    .map(|code| format!(", exit_code={code}"))
+                    .unwrap_or_default();
+                result.output = format!(
+                    "[exec 模型面抑制] 会话 {exec_session_id} 处于泄洪抑制状态（已投递 {delivered_bytes} B，累计产出 {produced_bytes} B，本次抑制 {withheld_bytes} B{exit_note}）。末尾片段：\n{tail}"
+                );
+                result.output_truncated = true;
+                result.omitted_bytes = result.omitted_bytes.saturating_add(withheld_bytes);
+            }
+        }
+
+        if is_terminal {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(exec_session_id.as_str());
+        }
     }
 }
 
@@ -97,6 +216,7 @@ impl ExecSessionPublisher for BusExecPublisher {
 struct ManagerExecHost {
     manager: Arc<ExecSessionManager>,
     publisher: Arc<dyn ExecSessionPublisher>,
+    spill_gate: McpExecSpillGate,
 }
 
 impl ManagerExecHost {
@@ -126,11 +246,12 @@ impl ExecSessionHost for ManagerExecHost {
         context: &ToolCallContext,
         request: ExecCommandRequest,
     ) -> Result<ExecCommandResult, ToolError> {
-        self.manager
+        let mut result = self
+            .manager
             .start(
                 ExecSessionStart {
                     owner_session_id: context.session_id.clone(),
-                    origin_turn_id: "GEMINI-MCP".into(),
+                    origin_turn_id: "LOCAL-WORK".into(),
                     origin_call_id: context.call_id.clone(),
                     command: request.command,
                     cwd: request.cwd,
@@ -145,8 +266,9 @@ impl ExecSessionHost for ManagerExecHost {
                 },
                 Arc::clone(&self.publisher),
             )
-            .map(Self::to_core_result)
-            .map_err(|error| ToolError::new(ToolErrorKind::Execution, error.message))
+            .map_err(|error| ToolError::new(ToolErrorKind::Execution, error.message))?;
+        self.spill_gate.apply(&mut result);
+        Ok(Self::to_core_result(result))
     }
 
     fn write_stdin(
@@ -154,7 +276,8 @@ impl ExecSessionHost for ManagerExecHost {
         context: &ToolCallContext,
         request: WriteStdinRequest,
     ) -> Result<ExecCommandResult, ToolError> {
-        self.manager
+        let mut result = self
+            .manager
             .poll(ExecSessionPoll {
                 exec_session_id: request.exec_session_id,
                 owner_session_id: context.session_id.clone(),
@@ -163,8 +286,9 @@ impl ExecSessionHost for ManagerExecHost {
                 max_output_bytes: request.max_output_chars as usize * 4,
                 cancellation: Arc::new(AtomicBool::new(false)),
             })
-            .map(Self::to_core_result)
-            .map_err(|error| ToolError::new(ToolErrorKind::Execution, error.message))
+            .map_err(|error| ToolError::new(ToolErrorKind::Execution, error.message))?;
+        self.spill_gate.apply(&mut result);
+        Ok(Self::to_core_result(result))
     }
 }
 
@@ -173,13 +297,37 @@ pub struct QaqhBridge {
     manager: Arc<Mutex<ToolManager>>,
     registry: NativeToolRegistry,
     exec_host: Arc<dyn ExecSessionHost>,
-    workspace_root: PathBuf,
+    ptc: PtcEngine,
+    workspace: WorkspaceState,
     bus: Arc<MonitorBus>,
     call_seq: Arc<AtomicU64>,
+    enable_bash: bool,
+    all_tools: bool,
+    allowed_tools: Vec<String>,
+    default_shell: String,
+    default_pty: bool,
+    exec_timeout_ms: u64,
+    code_mode: CodeModeState,
 }
 
 impl QaqhBridge {
-    pub fn new(workspace_root: PathBuf, bus: Arc<MonitorBus>) -> Self {
+    #[allow(dead_code)]
+    pub fn new(config: Arc<AppConfig>, workspace: WorkspaceState, bus: Arc<MonitorBus>) -> Self {
+        let code_mode = CodeModeState::new(config.code_mode, None);
+        Self::new_with_code_mode(config, workspace, code_mode, bus)
+    }
+
+    pub fn new_with_code_mode(
+        config: Arc<AppConfig>,
+        workspace: WorkspaceState,
+        code_mode: CodeModeState,
+        bus: Arc<MonitorBus>,
+    ) -> Self {
+        if !config.bash_path.trim().is_empty()
+            && std::path::Path::new(&config.bash_path).is_file()
+        {
+            qaqh_tools::process::exec::register_shell(&config.bash_path);
+        }
         let todo_host = Arc::new(MemoryTodoHost::default());
         let surface = build_session_tool_surface(todo_host, Vec::new());
         let exec_manager = Arc::new(ExecSessionManager::new());
@@ -189,54 +337,1335 @@ impl QaqhBridge {
         let exec_host: Arc<dyn ExecSessionHost> = Arc::new(ManagerExecHost {
             manager: exec_manager,
             publisher,
+            spill_gate: McpExecSpillGate::default(),
         });
+        let ptc = PtcEngine::spawn(SandboxLimits::default());
         Self {
             manager: surface.manager,
             registry: surface.registry,
             exec_host,
-            workspace_root,
+            ptc,
+            workspace,
             bus,
             call_seq: Arc::new(AtomicU64::new(1)),
+            enable_bash: config.enable_bash,
+            all_tools: config.all_tools,
+            allowed_tools: config.allowed_tools.clone(),
+            default_shell: config.default_shell.clone(),
+            default_pty: config.default_pty,
+            exec_timeout_ms: config.exec_timeout_ms,
+            code_mode,
         }
     }
 
-    pub fn list_mcp_tools(&self) -> Vec<Value> {
-        self.registry
-            .tool_defs()
-            .into_iter()
-            .filter(|def| !FILTERED_META_TOOLS.contains(&def.function.name.as_str()))
-            .map(|def| {
-                json!({
-                    "name": def.function.name,
-                    "description": def.function.description,
-                    "inputSchema": def.function.parameters
-                })
-            })
-            .collect()
+    #[cfg(test)]
+    pub fn code_mode(&self) -> CodeMode {
+        self.code_mode.get()
     }
 
-    pub async fn call_mcp_tool(&self, name: &str, args: Value) -> Value {
+    pub fn refresh_bus_summary(&self) {
+        let mode_label = self.code_mode.get().label().to_string();
+        let tools = self.list_tool_descriptors();
+        self.bus.set_tools_and_mode(mode_label, tools);
+    }
+
+    pub fn is_ptc_subtool_exposed(&self, name: &str) -> bool {
+        if name == "run_code" {
+            return false;
+        }
         if FILTERED_META_TOOLS.contains(&name) {
-            return json!({
-                "content": [{ "type": "text", "text": format!("Tool '{name}' is disabled in remote MCP bridge.") }],
-                "isError": true
+            return false;
+        }
+        if !self.enable_bash && BASH_TOOLS.contains(&name) {
+            return false;
+        }
+        if self.all_tools {
+            return true;
+        }
+        if !self.allowed_tools.is_empty() {
+            return self.allowed_tools.iter().any(|allowed| allowed == name);
+        }
+        CORE_MCP_TOOLS.contains(&name)
+    }
+
+    pub fn is_tool_exposed(&self, name: &str) -> bool {
+        let mode = self.code_mode.get();
+        if name == "run_code" {
+            return mode != CodeMode::Off;
+        }
+        if mode == CodeMode::Only {
+            return name == "get_workspace";
+        }
+        self.is_ptc_subtool_exposed(name)
+    }
+
+    fn run_code_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Body of `async function __qaq_main__(tools, state, console)` in erasable TypeScript/JS. Call `await tools.<name>(args)` and use `return` or `console.log(...)` for output."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "default": MCP_RUN_CODE_DEFAULT_TIMEOUT_MS,
+                    "minimum": 250,
+                    "maximum": MCP_RUN_CODE_MAX_TIMEOUT_MS,
+                    "description": "Watchdog wall-clock budget in ms (default 25000, max 45000 to stay inside 60s MCP request timeouts)."
+                },
+                "reset": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Reset the persistent cross-turn `state` object before running."
+                },
+                "brief": {
+                    "type": "string",
+                    "description": "Optional short summary (<=30 chars) of what this program is doing, shown in the local monitor UI."
+                }
+            },
+            "required": ["code"],
+            "additionalProperties": false
+        })
+    }
+
+    fn run_code_description() -> &'static str {
+        "Execute an async TypeScript/JavaScript function body in an isolated QuickJS sandbox (`oxc` TS-strip + `rquickjs`). Inside `code`, call `await tools.<name>(args)`, share data across turns via `state`, run parallel reads via `Promise.all`/`Promise.allSettled`, and catch typed `ToolCallError { tool, stage, code, retryable, detail, hint }`. Cuts multi-step MCP round-trips."
+    }
+
+    fn ptc_tool_decls(&self) -> Vec<PtcToolDecl> {
+        let mut decls = Vec::new();
+        if self.is_ptc_subtool_exposed("get_workspace") {
+            decls.push(PtcToolDecl {
+                name: "get_workspace".to_string(),
+                description: Self::get_workspace_description().to_string(),
+                input_schema: Self::get_workspace_schema(),
             });
         }
+        for def in self.registry.tool_defs() {
+            let name = def.function.name;
+            if !self.is_ptc_subtool_exposed(name.as_str()) {
+                continue;
+            }
+            let description = self.patch_tool_description(name.as_str(), def.function.description);
+            let input_schema = self.patch_tool_parameters(name.as_str(), def.function.parameters);
+            decls.push(PtcToolDecl {
+                name,
+                description,
+                input_schema,
+            });
+        }
+        decls
+    }
 
-        let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
-        let call_id = format!("mcp-call-{seq}");
-        let args_pretty = serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string());
-        let args_summary: String = args.to_string().chars().take(100).collect();
+    pub fn mcp_instructions(&self) -> String {
+        if self.code_mode.get() == CodeMode::Off {
+            return crate::mcp::SERVER_INSTRUCTIONS.to_string();
+        }
+        let sdk = render_ptc_sdk_instructions(&self.ptc_tool_decls());
+        format!("{}\n\n{sdk}", crate::mcp::SERVER_INSTRUCTIONS)
+    }
+
+    fn get_workspace_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "include_entries": {
+                    "type": "boolean",
+                    "description": "Whether to include top-level entries inside the workspace root (default: true)."
+                },
+                "brief": {
+                    "type": "string",
+                    "description": "Optional short summary (<=30 chars) of what this call is doing, shown in the local monitor UI."
+                }
+            },
+            "additionalProperties": false
+        })
+    }
+
+    fn get_workspace_description() -> &'static str {
+        "Get the active local workspace root directory, OS, default shell, and top-level directory entries. Call this first when starting a task before using file or exec tools."
+    }
+
+    fn inject_brief_property(params: &mut Value) {
+        if let Some(props) = params.get_mut("properties").and_then(|p| p.as_object_mut()) {
+            props
+                .entry("brief".to_string())
+                .or_insert_with(|| {
+                    json!({
+                        "type": "string",
+                        "description": "Optional short summary (<=30 chars) of what this call is doing, shown in the local monitor UI."
+                    })
+                });
+        }
+    }
+
+    fn patch_tool_parameters(&self, name: &str, mut params: Value) -> Value {
+        let confirm_exposed = self.is_tool_exposed("confirm_apply");
+        match name {
+            "exec_command" => {
+                if let Some(props) = params.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                    if !self.default_pty {
+                        if let Some(tty_obj) = props.get_mut("tty").and_then(|t| t.as_object_mut()) {
+                            tty_obj.insert("default".to_string(), json!(false));
+                            tty_obj.insert(
+                                "description".to_string(),
+                                json!("Allocate PTY (default false; set true only for interactive programs needing stdin)."),
+                            );
+                        }
+                    }
+                    if self.exec_timeout_ms > 0 {
+                        if let Some(timeout_obj) =
+                            props.get_mut("timeout_ms").and_then(|t| t.as_object_mut())
+                        {
+                            timeout_obj.insert("default".to_string(), json!(self.exec_timeout_ms));
+                            timeout_obj.insert(
+                                "description".to_string(),
+                                json!(format!(
+                                    "Hard deadline in ms (default {}ms; stops process tree on expiry).",
+                                    self.exec_timeout_ms
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+            "read_image" => {
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                        props.remove("image_index");
+                        if let Some(path_obj) = props.get_mut("path").and_then(|p| p.as_object_mut())
+                        {
+                            path_obj.insert(
+                                "description".to_string(),
+                                json!("Local image file path (png, jpg, jpeg, webp, gif; relative to workspace root or absolute)."),
+                            );
+                        }
+                    }
+                    obj.insert("required".to_string(), json!(["path"]));
+                }
+            }
+            "read" => {
+                if let Some(props) = params.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                    props.remove("if_hash");
+                    if let Some(item_props) = props
+                        .get_mut("requests")
+                        .and_then(|r| r.get_mut("items"))
+                        .and_then(|i| i.get_mut("properties"))
+                        .and_then(|p| p.as_object_mut())
+                    {
+                        item_props.remove("if_hash");
+                    }
+                }
+            }
+            "write" => {
+                if let Some(props) = params.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                    props.remove("expected_hash");
+                    if !confirm_exposed {
+                        props.remove("dry_run");
+                    }
+                }
+            }
+            "apply_patch" if !confirm_exposed => {
+                if let Some(props) =
+                    params.get_mut("properties").and_then(|p| p.as_object_mut())
+                {
+                    props.remove("dry_run");
+                }
+            }
+            "write_stdin" => {
+                if let Some(yield_obj) = params
+                    .get_mut("properties")
+                    .and_then(|p| p.get_mut("yield_time_ms"))
+                    .and_then(|y| y.as_object_mut())
+                {
+                    yield_obj.insert("maximum".to_string(), json!(MCP_WRITE_STDIN_MAX_YIELD_MS));
+                    yield_obj.insert(
+                        "description".to_string(),
+                        json!(format!(
+                            "Wait ms (5000..={MCP_WRITE_STDIN_MAX_YIELD_MS} poll; 250..=30000 send; capped below 60s MCP request timeout)."
+                        )),
+                    );
+                }
+            }
+            _ => {}
+        }
+        Self::inject_brief_property(&mut params);
+        params
+    }
+
+    fn patch_tool_description(&self, name: &str, original: String) -> String {
+        match name {
+            "read" => "Read text file(s) with line numbers; supports batching up to 8 via `requests`. For image files (.png, .jpg, .jpeg, .webp, .gif), use `read_image` instead.".to_string(),
+            "read_image" => "Load a local image file (png, jpg, jpeg, webp, gif) into visual context as an MCP image content block.".to_string(),
+            "apply_patch" => "Apply a structured patch wrapped in `*** Begin Patch` ... `*** End Patch` using `*** Update File: <path>`, `*** Add File: <path>`, `*** Delete File: <path>`, bare `@@` hunk headers (not unified `@@ -1,2 +1,2 @@`), and ` `/`+`/`-` line prefixes. Atomic pre-check.".to_string(),
+            "exec_command" => {
+                let pty_note = if self.default_pty {
+                    "PTY enabled by default"
+                } else {
+                    "defaults to non-PTY; pass `tty: true` only for interactive programs needing stdin"
+                };
+                if self.exec_timeout_ms > 0 {
+                    format!(
+                        "Run a shell command ({pty_note}; default hard timeout {}ms). Returns `exec_session_id` if still running; use `write_stdin` to poll output.",
+                        self.exec_timeout_ms
+                    )
+                } else {
+                    format!(
+                        "Run a shell command ({pty_note}). Returns `exec_session_id` if still running; use `write_stdin` to poll output."
+                    )
+                }
+            }
+            "write_stdin" => format!(
+                "Poll output from or send input to a running `exec_session_id` (poll wait capped at {MCP_WRITE_STDIN_MAX_YIELD_MS}ms for MCP timeout safety). Sending non-empty `chars` requires the session to have been started with `tty: true`; with `tty: false`, only empty `chars` (polling) or `\\u0003` (Ctrl-C) is supported."
+            ),
+            _ => original,
+        }
+    }
+
+    fn tool_annotations_for(&self, name: &str) -> Value {
+        if name == "get_workspace" {
+            return json!({
+                "title": "Get Workspace",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            });
+        }
+        if name == "run_code" {
+            return json!({
+                "title": "Run Code (PTC)",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            });
+        }
+        let snapshot = self.registry.snapshot();
+        if let Some(tool) = snapshot.get(name) {
+            let spec = tool.spec();
+            let read_only = spec.risk == ToolRisk::ReadOnly;
+            let destructive = matches!(spec.risk, ToolRisk::Write | ToolRisk::Destructive);
+            let open_world = matches!(spec.category, ToolCategory::Net)
+                || matches!(name, "exec_command" | "write_stdin");
+            return json!({
+                "readOnlyHint": read_only,
+                "destructiveHint": destructive,
+                "idempotentHint": spec.capabilities.idempotent,
+                "openWorldHint": open_world
+            });
+        }
+        json!({})
+    }
+
+    fn extract_brief(args: &mut Value) -> Option<String> {
+        args.as_object_mut()
+            .and_then(|obj| obj.remove("brief"))
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty())
+    }
+
+    fn short_path(raw: &str) -> String {
+        let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return ".".to_string();
+        }
+        trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_string()
+    }
+
+    fn compact_text(raw: &str, max_chars: usize) -> String {
+        let line = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let single_space: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut out: String = single_space.chars().take(max_chars).collect();
+        if single_space.chars().count() > max_chars {
+            out.push('…');
+        }
+        out
+    }
+
+    fn count_patch_files(input: &str) -> usize {
+        input
+            .lines()
+            .filter(|line| {
+                line.starts_with("*** Update File: ")
+                    || line.starts_with("*** Add File: ")
+                    || line.starts_with("*** Delete File: ")
+            })
+            .count()
+    }
+
+    fn format_tool_action(
+        name: &str,
+        args: &Value,
+        status: EventStatus,
+        brief: Option<&str>,
+        output_hint: Option<&str>,
+    ) -> (String, String) {
+        let (action_running, action_done, action_err, action_blk, target) = match name {
+            "get_workspace" => (
+                "正在检查工作区",
+                "已检查工作区",
+                "检查工作区失败",
+                "检查工作区被拦截",
+                String::new(),
+            ),
+            "read" => {
+                let tgt = if let Some(reqs) = args.get("requests").and_then(Value::as_array) {
+                    if reqs.len() == 1 {
+                        reqs[0]
+                            .get("path")
+                            .or_else(|| reqs[0].get("file_path"))
+                            .and_then(Value::as_str)
+                            .map(Self::short_path)
+                            .unwrap_or_else(|| "文件".to_string())
+                    } else {
+                        format!("{} 个文件", reqs.len())
+                    }
+                } else {
+                    args.get("path")
+                        .or_else(|| args.get("file_path"))
+                        .and_then(Value::as_str)
+                        .map(Self::short_path)
+                        .unwrap_or_else(|| "文件".to_string())
+                };
+                ("正在读取", "已读取", "读取失败", "读取被拦截", tgt)
+            }
+            "read_image" => {
+                let tgt = args
+                    .get("path")
+                    .or_else(|| args.get("file_path"))
+                    .and_then(Value::as_str)
+                    .map(Self::short_path)
+                    .unwrap_or_else(|| "图片".to_string());
+                ("正在查看图片", "已查看图片", "查看图片失败", "查看图片被拦截", tgt)
+            }
+            "edit" => {
+                let tgt = args
+                    .get("file_path")
+                    .or_else(|| args.get("path"))
+                    .or_else(|| args.get("file"))
+                    .and_then(Value::as_str)
+                    .map(Self::short_path)
+                    .unwrap_or_else(|| "文件".to_string());
+                ("正在编辑", "已编辑", "编辑失败", "编辑被拦截", tgt)
+            }
+            "write" => {
+                let tgt = args
+                    .get("path")
+                    .or_else(|| args.get("file_path"))
+                    .and_then(Value::as_str)
+                    .map(Self::short_path)
+                    .unwrap_or_else(|| "文件".to_string());
+                ("正在写入", "已写入", "写入失败", "写入被拦截", tgt)
+            }
+            "apply_patch" => {
+                let n = args
+                    .get("input")
+                    .or_else(|| args.get("patch"))
+                    .and_then(Value::as_str)
+                    .map(Self::count_patch_files)
+                    .unwrap_or(0);
+                let tgt = if n > 0 {
+                    format!("{n} 个文件")
+                } else {
+                    "代码".to_string()
+                };
+                ("正在应用补丁", "已应用补丁", "应用补丁失败", "应用补丁被拦截", tgt)
+            }
+            "glob" => {
+                let tgt = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .map(|p| Self::compact_text(p, 32))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "工作区".to_string());
+                ("正在查找文件", "已查找文件", "查找文件失败", "查找文件被拦截", tgt)
+            }
+            "grep" => {
+                let tgt = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .map(|p| format!("\"{}\"", Self::compact_text(p, 28)))
+                    .unwrap_or_else(|| "内容".to_string());
+                ("正在搜索", "已搜索", "搜索失败", "搜索被拦截", tgt)
+            }
+            "exec_command" => {
+                let tgt = args
+                    .get("cmd")
+                    .and_then(Value::as_str)
+                    .map(|c| Self::compact_text(c, 40))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "命令".to_string());
+                ("正在运行", "已运行", "运行失败", "命令被拦截", tgt)
+            }
+            "write_stdin" => {
+                let has_chars = args
+                    .get("chars")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| !c.is_empty());
+                if has_chars {
+                    ("正在向终端输入", "已发送终端输入", "终端输入失败", "终端输入被拦截", String::new())
+                } else {
+                    ("正在等待终端输出", "已获取终端输出", "等待终端失败", "终端轮询被拦截", String::new())
+                }
+            }
+            "delete" => {
+                let tgt = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(Self::short_path)
+                    .unwrap_or_else(|| "文件".to_string());
+                ("正在删除", "已删除", "删除失败", "删除被拦截", tgt)
+            }
+            "web_fetch" => {
+                let tgt = args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(|u| Self::compact_text(u, 36))
+                    .unwrap_or_else(|| "网页".to_string());
+                ("正在抓取网页", "已抓取网页", "抓取网页失败", "抓取网页被拦截", tgt)
+            }
+            "todo_write" | "todo_update" => (
+                "正在更新待办",
+                "已更新待办",
+                "更新待办失败",
+                "更新待办被拦截",
+                String::new(),
+            ),
+            "run_code" => (
+                "正在执行代码",
+                "已执行代码",
+                "执行代码失败",
+                "执行代码被拦截",
+                "PTC".to_string(),
+            ),
+            other => (
+                "正在执行",
+                "已完成",
+                "执行失败",
+                "执行被拦截",
+                other.to_string(),
+            ),
+        };
+
+        let verb = match status {
+            EventStatus::Running | EventStatus::Info => action_running,
+            EventStatus::Ok => action_done,
+            EventStatus::Blocked => action_blk,
+            EventStatus::Error => action_err,
+        };
+        let title = if target.is_empty() {
+            verb.to_string()
+        } else {
+            format!("{verb} {target}")
+        };
+
+        let summary = if let Some(b) = brief.filter(|s| !s.is_empty()) {
+            b.to_string()
+        } else if let Some(hint) = output_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            Self::compact_text(hint, 96)
+        } else if !target.is_empty() {
+            target
+        } else {
+            name.to_string()
+        };
+        (title, summary)
+    }
+
+    fn normalize_tool_args(&self, name: &str, mut args: Value) -> Value {
+        if name == "exec_command" {
+            if let Some(obj) = args.as_object_mut() {
+                if !self.default_pty && obj.get("tty").is_none_or(|v| v.is_null()) {
+                    obj.insert("tty".to_string(), json!(false));
+                }
+                if self.exec_timeout_ms > 0
+                    && obj.get("timeout_ms").is_none_or(|v| v.is_null())
+                {
+                    obj.insert("timeout_ms".to_string(), json!(self.exec_timeout_ms));
+                }
+            }
+        } else if name == "write_stdin" {
+            if let Some(obj) = args.as_object_mut() {
+                if let Some(ms) = obj.get("yield_time_ms").and_then(Value::as_u64) {
+                    if ms > MCP_WRITE_STDIN_MAX_YIELD_MS {
+                        obj.insert("yield_time_ms".to_string(), json!(MCP_WRITE_STDIN_MAX_YIELD_MS));
+                    }
+                }
+            }
+        }
+        args
+    }
+
+    fn strip_data_url_prefix(data: &str) -> &str {
+        if let Some(rest) = data.strip_prefix("data:") {
+            if let Some(idx) = rest.find(";base64,") {
+                return &rest[idx + ";base64,".len()..];
+            }
+        }
+        data
+    }
+
+    fn encode_png_within_budget(img: &image::DynamicImage) -> Option<Vec<u8>> {
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        let bytes = out.into_inner();
+        (bytes.len().div_ceil(3) * 4 <= MCP_IMAGE_MAX_BASE64_BYTES).then_some(bytes)
+    }
+
+    fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+        let rgb = img.to_rgb8();
+        let (width, height) = rgb.dimensions();
+        let mut out = Cursor::new(Vec::new());
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        encoder
+            .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+            .ok()?;
+        Some(out.into_inner())
+    }
+
+    fn make_preview_image(img: &image::DynamicImage) -> PreviewImage {
+        let thumb = if img.width().max(img.height()) > 360 {
+            img.resize(360, 360, image::imageops::FilterType::Triangle)
+        } else {
+            img.clone()
+        };
+        let rgba = thumb.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        PreviewImage {
+            width,
+            height,
+            rgba: Arc::from(rgba.into_raw()),
+        }
+    }
+
+    fn adapt_mcp_image(
+        img: &ToolImage,
+    ) -> (String, String, Option<(u32, u32)>, Option<PreviewImage>) {
+        let clean_b64 = Self::strip_data_url_prefix(img.data.trim());
+        let Ok(raw) = STANDARD.decode(clean_b64) else {
+            return (clean_b64.to_string(), img.mime_type.clone(), None, None);
+        };
+        let Ok(decoded) = image::load_from_memory(&raw) else {
+            return (clean_b64.to_string(), img.mime_type.clone(), None, None);
+        };
+        let preview = Some(Self::make_preview_image(&decoded));
+        let (w, h) = (decoded.width(), decoded.height());
+        if w.max(h) <= MCP_IMAGE_MAX_DIMENSION && clean_b64.len() <= MCP_IMAGE_MAX_BASE64_BYTES {
+            return (
+                clean_b64.to_string(),
+                img.mime_type.clone(),
+                Some((w, h)),
+                preview,
+            );
+        }
+
+        let resized = if w.max(h) > MCP_IMAGE_MAX_DIMENSION {
+            decoded.resize(
+                MCP_IMAGE_MAX_DIMENSION,
+                MCP_IMAGE_MAX_DIMENSION,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            decoded
+        };
+        let (nw, nh) = (resized.width(), resized.height());
+
+        if let Some(png) = Self::encode_png_within_budget(&resized) {
+            return (
+                STANDARD.encode(&png),
+                "image/png".to_string(),
+                Some((nw, nh)),
+                preview,
+            );
+        }
+        for quality in [85u8, 75, 60] {
+            if let Some(jpeg) = Self::encode_jpeg(&resized, quality) {
+                if jpeg.len().div_ceil(3) * 4 <= MCP_IMAGE_MAX_BASE64_BYTES || quality == 60 {
+                    return (
+                        STANDARD.encode(&jpeg),
+                        "image/jpeg".to_string(),
+                        Some((nw, nh)),
+                        preview,
+                    );
+                }
+            }
+        }
+        (
+            clean_b64.to_string(),
+            img.mime_type.clone(),
+            Some((w, h)),
+            preview,
+        )
+    }
+
+    fn build_workspace_payload(&self, args: &Value) -> (Value, usize) {
+        let include_entries = args
+            .get("include_entries")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let workspace_root = self.workspace.get();
+        let ws_display = self.workspace.display();
+
+        let mut entries_vec: Vec<(String, &'static str)> = Vec::new();
+        let mut truncated = false;
+        if include_entries {
+            if let Ok(read_dir) = std::fs::read_dir(&workspace_root) {
+                for item in read_dir.flatten() {
+                    let name = item.file_name().to_string_lossy().to_string();
+                    let kind = match item.file_type() {
+                        Ok(ft) if ft.is_dir() => "dir",
+                        Ok(ft) if ft.is_symlink() => "symlink",
+                        _ => "file",
+                    };
+                    entries_vec.push((name, kind));
+                }
+                entries_vec.sort_by(|a, b| {
+                    let rank = |k: &str| if k == "dir" { 0 } else { 1 };
+                    rank(a.1).cmp(&rank(b.1)).then_with(|| a.0.cmp(&b.0))
+                });
+                if entries_vec.len() > 100 {
+                    entries_vec.truncate(100);
+                    truncated = true;
+                }
+            }
+        }
+
+        let entries_json: Vec<Value> = entries_vec
+            .iter()
+            .map(|(name, kind)| json!({ "name": name, "kind": kind }))
+            .collect();
+
+        let mut payload = json!({
+            "workspace_root": ws_display,
+            "os": std::env::consts::OS,
+            "default_shell": self.default_shell,
+            "default_pty": self.default_pty,
+            "enable_bash": self.enable_bash,
+        });
+        if include_entries {
+            payload["entries"] = json!(entries_json);
+            if truncated {
+                payload["entries_truncated"] = json!(true);
+            }
+        }
+        (payload, entries_vec.len())
+    }
+
+    fn execute_get_workspace(&self, args: &Value, brief: Option<String>) -> Value {
+        let started = Instant::now();
+        let ws_display = self.workspace.display();
+        let (payload, entry_count) = self.build_workspace_payload(args);
+
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let args_pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+        let hint = format!("{ws_display} ({entry_count} 项)");
+        let (title, summary) = Self::format_tool_action(
+            "get_workspace",
+            args,
+            EventStatus::Ok,
+            brief.as_deref(),
+            Some(&hint),
+        );
+        let call_id = format!("mcp-call-{}", self.call_seq.fetch_add(1, Ordering::Relaxed));
+        self.bus.finish_tool_call(
+            &call_id,
+            "get_workspace",
+            title,
+            EventStatus::Ok,
+            summary,
+            format!("Tool: get_workspace\nDuration: {elapsed_ms}ms\nArgs:\n{args_pretty}\n\nOutput:\n{text}"),
+            brief,
+            Some(elapsed_ms),
+            Some(args_pretty),
+            Some(text.clone()),
+            None,
+            None,
+        );
+
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": false
+        })
+    }
+
+    fn v3_failure_to_tool_failure(v3: V3ToolFailure, fallback_path: Option<String>) -> ToolFailure {
+        let stage = match v3.stage.as_str() {
+            "registry" => ErrorStage::Registry,
+            "policy" => ErrorStage::Policy,
+            "args_decode" => ErrorStage::ArgsDecode,
+            "permission" => ErrorStage::Permission,
+            "sandbox" => ErrorStage::Sandbox,
+            "scheduler" => ErrorStage::Scheduler,
+            "timeout" => ErrorStage::Timeout,
+            "cancelled" => ErrorStage::Cancelled,
+            "transport" => ErrorStage::Transport,
+            "resource" => ErrorStage::Resource,
+            _ => ErrorStage::Execution,
+        };
+        let code = ToolErrorCode::try_new(&v3.code).unwrap_or_else(|_| ToolErrorCode::io_fault());
+        let path = fallback_path.unwrap_or_default();
+        let detail = match v3.code.as_str() {
+            "field_violation" => ErrorDetail::FieldViolation {
+                field: "arguments".to_string(),
+                reason: v3.summary.clone(),
+            },
+            "text_mismatch" => ErrorDetail::TextMismatch {
+                path,
+                reason: v3.summary.clone(),
+            },
+            "path_outside_workspace" => ErrorDetail::PathOutsideWorkspace { path },
+            "sandbox_blocked" => ErrorDetail::SandboxBlocked {
+                reason: v3.summary.clone(),
+            },
+            "policy_denied" => ErrorDetail::PolicyDenied {
+                reason: v3.summary.clone(),
+            },
+            "process_exited" => ErrorDetail::ProcessExited { exit_code: -1 },
+            "skipped_after_prior_failure" => ErrorDetail::SkippedAfterFailure {
+                cause_call_id: String::new(),
+            },
+            "resource_missing" => ErrorDetail::ResourceMissing { path },
+            "resource_oom_killed" => ErrorDetail::ResourceOom {
+                scope: "exec".to_string(),
+                peak_rss_bytes: None,
+            },
+            _ => ErrorDetail::IoFault {
+                reason: v3.summary.clone(),
+            },
+        };
+        let mut failure = ToolFailure::new(stage, code, detail);
+        if v3.retryable {
+            failure = failure.as_retryable();
+        }
+        if let Some(hint) = v3.recovery_hint {
+            failure = failure.with_hint(hint);
+        }
+        failure
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn call_ptc_subcall(
+        &self,
+        subcall_id: &str,
+        parent_call_id: &str,
+        name: &str,
+        mut args: Value,
+        collected_images: Arc<Mutex<Vec<ToolImage>>>,
+    ) -> Result<Value, ToolFailure> {
+        if !self.is_ptc_subtool_exposed(name) {
+            return Err(ToolFailure::new(
+                ErrorStage::Policy,
+                ToolErrorCode::policy_denied(),
+                ErrorDetail::PolicyDenied {
+                    reason: format!("tool '{name}' is not enabled in PTC bridge"),
+                },
+            ));
+        }
+
+        let _ = Self::extract_brief(&mut args);
+        if name == "get_workspace" {
+            self.bus
+                .update_call_live_line(parent_call_id, "检查工作区 (get_workspace)");
+            let (payload, _) = self.build_workspace_payload(&args);
+            let text =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            return Ok(json!({
+                "ok": true,
+                "text": text,
+                "workspace": payload
+            }));
+        }
 
         let category = self
             .registry
             .snapshot()
             .get(name)
             .map(|t| t.spec().category)
-            .unwrap_or(ToolCategory::Write);
+            .ok_or_else(|| {
+                ToolFailure::new(
+                    ErrorStage::Registry,
+                    ToolErrorCode::field_violation(),
+                    ErrorDetail::FieldViolation {
+                        field: "tool".to_string(),
+                        reason: format!("unknown tool '{name}'"),
+                    },
+                )
+            })?;
+
+        if matches!(name, "write" | "apply_patch")
+            && !self.is_ptc_subtool_exposed("confirm_apply")
+            && args.get("dry_run").and_then(Value::as_bool) == Some(true)
+        {
+            return Err(ToolFailure::new(
+                ErrorStage::ArgsDecode,
+                ToolErrorCode::field_violation(),
+                ErrorDetail::FieldViolation {
+                    field: "dry_run".to_string(),
+                    reason: "dry_run=true is disabled because confirm_apply is not exposed"
+                        .to_string(),
+                },
+            ));
+        }
+
+        let args = self.normalize_tool_args(name, args);
+        let fallback_path = args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let (live_title, _) =
+            Self::format_tool_action(name, &args, EventStatus::Running, None, None);
+        self.bus.update_call_live_line(parent_call_id, live_title);
+
+        let workspace_root = self.workspace.get();
+        let invocation = ToolInvocation {
+            session_id: "local-work-mcp-session".to_string(),
+            call_id: subcall_id.to_string(),
+            tool_name: name.to_string(),
+            args,
+            category,
+        };
+
+        match admit(
+            invocation,
+            PermissionLevel::SkipPermissions as u8,
+            &workspace_root,
+            &HashSet::new(),
+        ) {
+            Admission::ApprovalRequired(challenge) => Err(ToolFailure::new(
+                ErrorStage::Permission,
+                ToolErrorCode::policy_denied(),
+                ErrorDetail::PolicyDenied {
+                    reason: challenge.reason().to_string(),
+                },
+            )),
+            Admission::Denied(reason) => Err(ToolFailure::new(
+                ErrorStage::Policy,
+                ToolErrorCode::policy_denied(),
+                ErrorDetail::PolicyDenied { reason },
+            )),
+            Admission::Authorized(authorized) => {
+                let context = ToolCallContext {
+                    call_id: subcall_id.to_string(),
+                    session_id: "local-work-mcp-session".to_string(),
+                    workspace_root: workspace_root.clone(),
+                    permission_level: PermissionLevel::SkipPermissions,
+                    sandbox: SandboxMode::Main,
+                    sandbox_spec: SandboxSpec::for_permission(
+                        workspace_root,
+                        PermissionLevel::SkipPermissions,
+                        false,
+                    ),
+                    exec_default_shell: Some(self.default_shell.clone()),
+                    exec_max_output_chars: Some(32_000),
+                    timeout: Duration::from_millis(self.exec_timeout_ms),
+                    cancellation: CancellationToken::new(),
+                    exec_progress: None,
+                    exec_host: Some(Arc::clone(&self.exec_host)),
+                    official_web: None,
+                    source: ToolCallSource::Model,
+                };
+                let Some(res) = dispatch_authorized_v2(authorized, context, &self.manager).await
+                else {
+                    return Err(ToolFailure::new(
+                        ErrorStage::Registry,
+                        ToolErrorCode::field_violation(),
+                        ErrorDetail::FieldViolation {
+                            field: "tool".to_string(),
+                            reason: format!("unknown tool '{name}'"),
+                        },
+                    ));
+                };
+
+                if !res.success {
+                    if let Some(v3) = res.failure {
+                        return Err(Self::v3_failure_to_tool_failure(v3, fallback_path));
+                    }
+                    return Err(ToolFailure::new(
+                        ErrorStage::Execution,
+                        ToolErrorCode::io_fault(),
+                        ErrorDetail::IoFault {
+                            reason: res.content,
+                        },
+                    ));
+                }
+
+                let has_images = !res.result.images.is_empty();
+                if has_images {
+                    collected_images
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(res.result.images);
+                }
+
+                let mut out = json!({
+                    "ok": true,
+                    "text": res.content,
+                });
+                if has_images {
+                    out["image_attached"] = json!(true);
+                }
+                if let Some(ToolCallOutcome::Yielded { exec_session_id }) = res.outcome {
+                    out["yielded"] = json!(true);
+                    out["exec_session_id"] = json!(exec_session_id.as_str());
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    async fn execute_run_code(&self, args: Value, brief: Option<String>) -> Value {
+        let Some(code) = args.get("code").and_then(Value::as_str).map(str::to_string) else {
+            return json!({
+                "content": [{ "type": "text", "text": "run_code: missing required string argument `code`." }],
+                "isError": true
+            });
+        };
+        if code.trim().is_empty() {
+            return json!({
+                "content": [{ "type": "text", "text": "run_code: `code` must not be empty." }],
+                "isError": true
+            });
+        }
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(MCP_RUN_CODE_DEFAULT_TIMEOUT_MS)
+            .clamp(250, MCP_RUN_CODE_MAX_TIMEOUT_MS);
+        let reset_state = args
+            .get("reset")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
+        let call_id = format!("mcp-call-{seq}");
+        let args_pretty = serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string());
+        let (run_title, run_summary) = Self::format_tool_action(
+            "run_code",
+            &args,
+            EventStatus::Running,
+            brief.as_deref(),
+            None,
+        );
+        self.bus.begin_tool_call(
+            &call_id,
+            "run_code",
+            run_title,
+            run_summary,
+            format!("Tool: run_code\nArgs:\n{args_pretty}"),
+            brief.clone(),
+            Some(args_pretty.clone()),
+            None,
+        );
+
+        let collected_images: Arc<Mutex<Vec<ToolImage>>> = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(McpPtcHost {
+            bridge: self.clone(),
+            parent_call_id: call_id.clone(),
+            tokio_handle: tokio::runtime::Handle::current(),
+            tool_names: self
+                .ptc_tool_decls()
+                .into_iter()
+                .map(|d| d.name)
+                .collect(),
+            collected_images: Arc::clone(&collected_images),
+        });
+
+        let started = Instant::now();
+        let report_res = self
+            .ptc
+            .run(
+                code.clone(),
+                host,
+                RunOptions {
+                    timeout: Duration::from_millis(timeout_ms),
+                    reset_state,
+                    parent_call_id: call_id.clone(),
+                },
+            )
+            .await;
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let images = std::mem::take(&mut *collected_images.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut image_blocks: Vec<Value> = Vec::with_capacity(images.len());
+        let mut preview_image: Option<PreviewImage> = None;
+        for img in &images {
+            let (data, mime_type, _dims, preview) = Self::adapt_mcp_image(img);
+            if preview_image.is_none() {
+                preview_image = preview;
+            }
+            image_blocks.push(json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime_type,
+                "annotations": { "audience": ["assistant", "user"] }
+            }));
+        }
+
+        let (success, status, text_out) = match report_res {
+            Err(failure) => {
+                let model = qaqh_tool_core::v2::project_model_failure(&failure);
+                (false, EventStatus::Error, model.model_text())
+            }
+            Ok(report) => {
+                let mut lines: Vec<String> = Vec::new();
+                let (ok, st) = match &report.outcome {
+                    RunOutcome::Completed { value, state_reset } => {
+                        match value {
+                            Some(v) => {
+                                let pretty = serde_json::to_string_pretty(v)
+                                    .unwrap_or_else(|_| v.to_string());
+                                lines.push(pretty);
+                            }
+                            None => lines.push("(completed with undefined)".to_string()),
+                        }
+                        if *state_reset {
+                            lines.push("[state_reset: true]".to_string());
+                        }
+                        (true, EventStatus::Ok)
+                    }
+                    RunOutcome::Failed {
+                        kind,
+                        message,
+                        tool_error,
+                        state_reset,
+                    } => {
+                        let kind_str = match kind {
+                            RunFailureKind::ToolErrorUnhandled => "tool_error_unhandled",
+                            RunFailureKind::JsException => "js_exception",
+                            RunFailureKind::Timeout => "timeout",
+                            RunFailureKind::OutOfMemory => "out_of_memory",
+                        };
+                        lines.push(format!("[run_code failed: {kind_str}] {message}"));
+                        if let Some(te) = tool_error {
+                            lines.push(format!(
+                                "tool_error: tool={:?} stage={:?} code={:?} retryable={:?} hint={:?}",
+                                te.tool, te.stage, te.code, te.retryable, te.hint
+                            ));
+                        }
+                        if *state_reset {
+                            lines.push("[state_reset: true — previous state cleared]".to_string());
+                        }
+                        (false, EventStatus::Error)
+                    }
+                };
+
+                if !report.console.is_empty() {
+                    lines.push(format!("\n--- console ---\n{}", report.console.join("\n")));
+                }
+                if !report.subcalls.is_empty() {
+                    let sub_lines: Vec<String> = report
+                        .subcalls
+                        .iter()
+                        .map(|s| {
+                            if s.ok {
+                                format!("{} · {} · ok", s.call_id, s.tool)
+                            } else {
+                                format!(
+                                    "{} · {} · err({})",
+                                    s.call_id,
+                                    s.tool,
+                                    s.failure_code.as_deref().unwrap_or("error")
+                                )
+                            }
+                        })
+                        .collect();
+                    lines.push(format!(
+                        "\n--- subcalls ({}) ---\n{}",
+                        report.subcalls.len(),
+                        sub_lines.join("\n")
+                    ));
+                }
+                if !image_blocks.is_empty() {
+                    lines.push(format!("\n[attached {} image(s)]", image_blocks.len()));
+                }
+                (ok, st, lines.join("\n"))
+            }
+        };
+
+        let (done_title, done_summary) = Self::format_tool_action(
+            "run_code",
+            &args,
+            status,
+            brief.as_deref(),
+            Some(&text_out),
+        );
+        self.bus.finish_tool_call(
+            &call_id,
+            "run_code",
+            done_title,
+            status,
+            done_summary,
+            format!("Tool: run_code\nDuration: {elapsed_ms}ms\nCode:\n{code}\n\nOutput:\n{text_out}"),
+            brief,
+            Some(elapsed_ms),
+            Some(format!("// code:\n{code}")),
+            Some(text_out.clone()),
+            None,
+            preview_image,
+        );
+
+        let mut content = vec![json!({ "type": "text", "text": text_out })];
+        content.extend(image_blocks);
+        json!({
+            "content": content,
+            "isError": !success
+        })
+    }
+
+    pub fn list_mcp_tools(&self) -> Vec<Value> {
+        let mut tools: Vec<Value> = Vec::new();
+        if self.is_tool_exposed("get_workspace") {
+            tools.push(json!({
+                "name": "get_workspace",
+                "description": Self::get_workspace_description(),
+                "inputSchema": Self::get_workspace_schema(),
+                "annotations": self.tool_annotations_for("get_workspace")
+            }));
+        }
+        if self.is_tool_exposed("run_code") {
+            tools.push(json!({
+                "name": "run_code",
+                "description": Self::run_code_description(),
+                "inputSchema": Self::run_code_schema(),
+                "annotations": self.tool_annotations_for("run_code")
+            }));
+        }
+        tools.extend(
+            self.registry
+                .tool_defs()
+                .into_iter()
+                .filter(|def| self.is_tool_exposed(def.function.name.as_str()))
+                .map(|def| {
+                    let name = def.function.name;
+                    let description = self.patch_tool_description(name.as_str(), def.function.description);
+                    let params = self.patch_tool_parameters(name.as_str(), def.function.parameters);
+                    let annotations = self.tool_annotations_for(name.as_str());
+                    json!({
+                        "name": name,
+                        "description": description,
+                        "inputSchema": params,
+                        "annotations": annotations
+                    })
+                }),
+        );
+        tools
+    }
+
+    pub fn list_tool_descriptors(&self) -> Vec<ToolDescriptor> {
+        let snapshot = self.registry.snapshot();
+        let mut tools: Vec<ToolDescriptor> = Vec::new();
+        if self.is_tool_exposed("get_workspace") {
+            let schema = Self::get_workspace_schema();
+            tools.push(ToolDescriptor {
+                name: "get_workspace".to_string(),
+                description: Self::get_workspace_description().to_string(),
+                category: "Workspace".to_string(),
+                schema_pretty: serde_json::to_string_pretty(&schema)
+                    .unwrap_or_else(|_| schema.to_string()),
+            });
+        }
+        if self.is_tool_exposed("run_code") {
+            let schema = Self::run_code_schema();
+            tools.push(ToolDescriptor {
+                name: "run_code".to_string(),
+                description: Self::run_code_description().to_string(),
+                category: "CodeMode".to_string(),
+                schema_pretty: serde_json::to_string_pretty(&schema)
+                    .unwrap_or_else(|_| schema.to_string()),
+            });
+        }
+        tools.extend(
+            self.registry
+                .tool_defs()
+                .into_iter()
+                .filter(|def| self.is_tool_exposed(def.function.name.as_str()))
+                .map(|def| {
+                    let name = def.function.name;
+                    let category = snapshot
+                        .get(name.as_str())
+                        .map(|t| format!("{:?}", t.spec().category))
+                        .unwrap_or_else(|| "General".to_string());
+                    let description = self.patch_tool_description(name.as_str(), def.function.description);
+                    let params = self.patch_tool_parameters(name.as_str(), def.function.parameters);
+                    let schema_pretty = serde_json::to_string_pretty(&params)
+                        .unwrap_or_else(|_| params.to_string());
+                    ToolDescriptor {
+                        name,
+                        description,
+                        category,
+                        schema_pretty,
+                    }
+                }),
+        );
+        tools
+    }
+
+    pub async fn call_mcp_tool(&self, name: &str, args: Value) -> Result<Value, (i32, String)> {
+        if !self.is_tool_exposed(name) {
+            self.bus.push(
+                "qaqh-tools",
+                name,
+                EventStatus::Blocked,
+                format!("未开放工具: {name}"),
+                format!("Tool '{name}' is not enabled in the current MCP tool surface."),
+            );
+            return Err((-32602, format!("Unknown or disabled tool: '{name}'")));
+        }
+        let mut args = args;
+        let brief = Self::extract_brief(&mut args);
+        if name == "get_workspace" {
+            return Ok(self.execute_get_workspace(&args, brief));
+        }
+        if name == "run_code" {
+            return Ok(self.execute_run_code(args, brief).await);
+        }
+
+        let category = match self.registry.snapshot().get(name) {
+            Some(tool) => tool.spec().category,
+            None => {
+                self.bus.push(
+                    "qaqh-tools",
+                    name,
+                    EventStatus::Error,
+                    format!("未知工具: {name}"),
+                    format!("Unknown tool: {name}"),
+                );
+                return Err((-32602, format!("Unknown tool: '{name}'")));
+            }
+        };
+
+        if matches!(name, "write" | "apply_patch")
+            && !self.is_tool_exposed("confirm_apply")
+            && args.get("dry_run").and_then(Value::as_bool) == Some(true)
+        {
+            return Ok(json!({
+                "content": [{ "type": "text", "text": "dry_run=true is disabled in this MCP bridge because confirm_apply is not exposed; omit dry_run or set dry_run=false." }],
+                "isError": true
+            }));
+        }
+
+        let args = self.normalize_tool_args(name, args);
+        let args_for_format = args.clone();
+        let workspace_root = self.workspace.get();
+
+        let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
+        let call_id = format!("mcp-call-{seq}");
+        let args_pretty = serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string());
 
         let invocation = ToolInvocation {
-            session_id: "gemini-mcp-session".to_string(),
+            session_id: "local-work-mcp-session".to_string(),
             call_id: call_id.clone(),
             tool_name: name.to_string(),
             args,
@@ -247,66 +1676,108 @@ impl QaqhBridge {
         match admit(
             invocation,
             PermissionLevel::SkipPermissions as u8,
-            &self.workspace_root,
+            &workspace_root,
             &HashSet::new(),
         ) {
             Admission::ApprovalRequired(challenge) => {
                 let reason = challenge.reason().to_string();
-                self.bus.push(
-                    "qaqh-tools",
+                let (title, summary) = Self::format_tool_action(
                     name,
+                    &args_for_format,
                     EventStatus::Blocked,
-                    format!("审批拦截: {reason}"),
-                    format!("Args:\n{args_pretty}\n\nBlocked Reason:\n{reason}"),
+                    brief.as_deref(),
+                    Some(&reason),
                 );
-                json!({
+                self.bus.finish_tool_call(
+                    &call_id,
+                    name,
+                    title,
+                    EventStatus::Blocked,
+                    summary,
+                    format!("Args:\n{args_pretty}\n\nBlocked Reason:\n{reason}"),
+                    brief,
+                    None,
+                    Some(args_pretty),
+                    Some(reason.clone()),
+                    None,
+                    None,
+                );
+                Ok(json!({
                     "content": [{ "type": "text", "text": format!("Blocked by QAQHarness safety policy: {reason}") }],
                     "isError": true
-                })
+                }))
             }
             Admission::Denied(reason) => {
-                self.bus.push(
-                    "qaqh-tools",
+                let (title, summary) = Self::format_tool_action(
                     name,
+                    &args_for_format,
                     EventStatus::Blocked,
-                    format!("策略拒绝: {reason}"),
-                    format!("Args:\n{args_pretty}\n\nDenied Reason:\n{reason}"),
+                    brief.as_deref(),
+                    Some(&reason),
                 );
-                json!({
+                self.bus.finish_tool_call(
+                    &call_id,
+                    name,
+                    title,
+                    EventStatus::Blocked,
+                    summary,
+                    format!("Args:\n{args_pretty}\n\nDenied Reason:\n{reason}"),
+                    brief,
+                    None,
+                    Some(args_pretty),
+                    Some(reason.clone()),
+                    None,
+                    None,
+                );
+                Ok(json!({
                     "content": [{ "type": "text", "text": format!("Denied by QAQHarness safety policy: {reason}") }],
                     "isError": true
-                })
+                }))
             }
             Admission::Authorized(authorized) => {
-                let bus_for_progress = Arc::clone(&self.bus);
-                let tool_name_for_progress = name.to_string();
-                let progress_sender = ExecProgressSender::with_sink(move |ev| {
-                    let line = format!("{:?}", ev);
-                    let preview: String = line.chars().take(100).collect();
-                    bus_for_progress.push(
-                        "progress",
-                        &tool_name_for_progress,
-                        EventStatus::Running,
-                        preview,
-                        line,
-                    );
-                    true
-                });
+                let initial_exec_session = (name == "write_stdin")
+                    .then(|| {
+                        args_for_format
+                            .get("exec_session_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .flatten();
+                let (run_title, run_summary) = Self::format_tool_action(
+                    name,
+                    &args_for_format,
+                    EventStatus::Running,
+                    brief.as_deref(),
+                    None,
+                );
+                self.bus.begin_tool_call(
+                    &call_id,
+                    name,
+                    run_title,
+                    run_summary,
+                    format!("Tool: {name}\nArgs:\n{args_pretty}"),
+                    brief.clone(),
+                    Some(args_pretty.clone()),
+                    initial_exec_session,
+                );
+
+                // Progress events are folded into the active tool card instead of spawning noisy rows.
+                let progress_sender = ExecProgressSender::with_sink(|_| true);
 
                 let mut context = ToolCallContext {
-                    call_id,
-                    session_id: "gemini-mcp-session".to_string(),
-                    workspace_root: self.workspace_root.clone(),
+                    call_id: call_id.clone(),
+                    session_id: "local-work-mcp-session".to_string(),
+                    workspace_root: workspace_root.clone(),
                     permission_level: PermissionLevel::SkipPermissions,
                     sandbox: SandboxMode::Main,
                     sandbox_spec: SandboxSpec::for_permission(
-                        self.workspace_root.clone(),
+                        workspace_root,
                         PermissionLevel::SkipPermissions,
                         false,
                     ),
-                    exec_default_shell: None,
+                    exec_default_shell: Some(self.default_shell.clone()),
                     exec_max_output_chars: Some(32_000),
-                    timeout: Duration::ZERO,
+                    timeout: Duration::from_millis(self.exec_timeout_ms),
                     cancellation: CancellationToken::new(),
                     exec_progress: Some(progress_sender),
                     exec_host: Some(Arc::clone(&self.exec_host)),
@@ -317,49 +1788,668 @@ impl QaqhBridge {
 
                 match dispatch_authorized_v2(authorized, context, &self.manager).await {
                     Some(res) => {
-                        let elapsed_ms = started.elapsed().as_millis();
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
                         let status = if res.success {
                             EventStatus::Ok
                         } else {
                             EventStatus::Error
                         };
-                        let out_preview: String = res.content.chars().take(120).collect();
-                        let delta_info = res
-                            .code_delta
+
+                        let mut image_blocks: Vec<Value> = Vec::with_capacity(res.result.images.len());
+                        let mut image_notes: Vec<String> = Vec::with_capacity(res.result.images.len());
+                        let mut preview_image: Option<PreviewImage> = None;
+                        for img in &res.result.images {
+                            let (data, mime_type, dims, preview) = Self::adapt_mcp_image(img);
+                            if preview_image.is_none() {
+                                preview_image = preview;
+                            }
+                            let dim_label = dims
+                                .map(|(w, h)| format!("{w}x{h}, "))
+                                .unwrap_or_default();
+                            image_notes.push(format!("{dim_label}{mime_type}, {} b64 chars", data.len()));
+                            image_blocks.push(json!({
+                                "type": "image",
+                                "data": data,
+                                "mimeType": mime_type,
+                                "annotations": {
+                                    "audience": ["assistant", "user"]
+                                }
+                            }));
+                        }
+
+                        let text_content = if image_notes.is_empty() {
+                            res.content.clone()
+                        } else {
+                            format!("{} ({})", res.content, image_notes.join("; "))
+                        };
+
+                        let delta_pretty = res.code_delta.as_ref().map(|d| format!("{d:?}"));
+                        let delta_info = delta_pretty
                             .as_ref()
-                            .map(|d| format!("\n\nCodeDelta: {:?}", d))
+                            .map(|d| format!("\n\nCodeDelta: {d}"))
                             .unwrap_or_default();
-                        self.bus.push(
-                            "qaqh-tools",
-                            format!("{name} ({elapsed_ms}ms)"),
+                        let (done_title, done_summary) = Self::format_tool_action(
+                            name,
+                            &args_for_format,
                             status,
-                            format!("{args_summary} -> {out_preview}"),
+                            brief.as_deref(),
+                            Some(&text_content),
+                        );
+                        self.bus.finish_tool_call(
+                            &call_id,
+                            name,
+                            done_title,
+                            status,
+                            done_summary,
                             format!(
-                                "Tool: {name}\nDuration: {elapsed_ms}ms\nArgs:\n{args_pretty}\n\nOutput:\n{}{delta_info}",
-                                res.content
+                                "Tool: {name}\nDuration: {elapsed_ms}ms\nArgs:\n{args_pretty}\n\nOutput:\n{text_content}{delta_info}"
                             ),
+                            brief,
+                            Some(elapsed_ms),
+                            Some(args_pretty),
+                            Some(text_content.clone()),
+                            delta_pretty,
+                            preview_image,
                         );
 
-                        json!({
-                            "content": [{ "type": "text", "text": res.content }],
+                        let mut content = vec![json!({ "type": "text", "text": text_content })];
+                        content.extend(image_blocks);
+
+                        Ok(json!({
+                            "content": content,
                             "isError": !res.success
-                        })
+                        }))
                     }
                     None => {
-                        self.bus.push(
-                            "qaqh-tools",
+                        let (err_title, err_summary) = Self::format_tool_action(
                             name,
+                            &args_for_format,
                             EventStatus::Error,
-                            format!("未知工具: {name}"),
-                            format!("Unknown tool: {name}\nArgs:\n{args_pretty}"),
+                            brief.as_deref(),
+                            Some("Unknown tool"),
                         );
-                        json!({
-                            "content": [{ "type": "text", "text": format!("Unknown tool: {name}") }],
-                            "isError": true
-                        })
+                        self.bus.finish_tool_call(
+                            &call_id,
+                            name,
+                            err_title,
+                            EventStatus::Error,
+                            err_summary,
+                            format!("Unknown tool: {name}\nArgs:\n{args_pretty}"),
+                            brief,
+                            None,
+                            Some(args_pretty),
+                            Some(format!("Unknown tool: {name}")),
+                            None,
+                            None,
+                        );
+                        Err((-32602, format!("Unknown tool: '{name}'")))
                     }
                 }
             }
         }
+    }
+}
+
+struct McpPtcHost {
+    bridge: QaqhBridge,
+    parent_call_id: String,
+    tokio_handle: tokio::runtime::Handle,
+    tool_names: Vec<String>,
+    collected_images: Arc<Mutex<Vec<ToolImage>>>,
+}
+
+impl ToolHost for McpPtcHost {
+    fn tool_names(&self) -> Vec<String> {
+        self.tool_names.clone()
+    }
+
+    fn call(
+        &self,
+        call_id: &str,
+        tool: &str,
+        args: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ToolFailure>> + Send>> {
+        let bridge = self.bridge.clone();
+        let parent_call_id = self.parent_call_id.clone();
+        let subcall_id = call_id.to_string();
+        let tool = tool.to_string();
+        let handle = self.tokio_handle.clone();
+        let images = Arc::clone(&self.collected_images);
+
+        Box::pin(async move {
+            let joined = handle
+                .spawn(async move {
+                    bridge
+                        .call_ptc_subcall(&subcall_id, &parent_call_id, &tool, args, images)
+                        .await
+                })
+                .await;
+            match joined {
+                Ok(res) => res,
+                Err(err) => Err(ToolFailure::new(
+                    ErrorStage::Execution,
+                    ToolErrorCode::io_fault(),
+                    ErrorDetail::IoFault {
+                        reason: format!("PTC subcall task panicked: {err}"),
+                    },
+                )),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn test_config(enable_bash: bool) -> Arc<AppConfig> {
+        Arc::new(AppConfig {
+            config_path: PathBuf::from(".mcp-config.json"),
+            config_dir: PathBuf::from("."),
+            port: 11871,
+            host: String::new(),
+            workspace_root: PathBuf::from("."),
+            client_id: "id".to_string(),
+            client_secret: "sec".to_string(),
+            approval_password: "pw".to_string(),
+            enable_bash,
+            exec_timeout_ms: 30_000,
+            public_origin: String::new(),
+            tls_cert_path: None,
+            tls_key_path: None,
+            bash_path: String::new(),
+            default_shell: "bash".to_string(),
+            default_pty: false,
+            allowed_tools: Vec::new(),
+            all_tools: false,
+            code_mode: CodeMode::Hybrid,
+        })
+    }
+
+    fn test_bridge(enable_bash: bool) -> QaqhBridge {
+        let cfg = test_config(enable_bash);
+        let ws = WorkspaceState::new(cfg.workspace_root.clone(), None);
+        QaqhBridge::new(cfg, ws, MonitorBus::new())
+    }
+
+    #[test]
+    fn exposes_only_core_tools_by_default() {
+        let bridge = test_bridge(true);
+        let mut names: Vec<String> = bridge
+            .list_tool_descriptors()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "apply_patch",
+                "edit",
+                "exec_command",
+                "get_workspace",
+                "glob",
+                "grep",
+                "read",
+                "read_image",
+                "run_code",
+                "write",
+                "write_stdin",
+            ]
+        );
+        assert!(!bridge.is_tool_exposed("visualize"));
+        assert!(!bridge.is_tool_exposed("confirm_apply"));
+        assert!(!bridge.is_tool_exposed("todo_write"));
+        assert!(!bridge.is_tool_exposed("web_fetch"));
+    }
+
+    #[test]
+    fn no_bash_removes_exec_tools() {
+        let bridge = test_bridge(false);
+        let mut names: Vec<String> = bridge
+            .list_tool_descriptors()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "apply_patch",
+                "edit",
+                "get_workspace",
+                "glob",
+                "grep",
+                "read",
+                "read_image",
+                "run_code",
+                "write",
+            ]
+        );
+    }
+
+    #[test]
+    fn code_mode_only_exposes_workspace_and_run_code_at_top_level() {
+        let mut cfg = (*test_config(true)).clone();
+        cfg.code_mode = CodeMode::Only;
+        let ws = WorkspaceState::new(cfg.workspace_root.clone(), None);
+        let bridge = QaqhBridge::new(Arc::new(cfg), ws, MonitorBus::new());
+        let mut names: Vec<String> = bridge
+            .list_tool_descriptors()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["get_workspace", "run_code"]);
+        assert!(bridge.is_ptc_subtool_exposed("read"));
+        assert!(bridge.is_ptc_subtool_exposed("read_image"));
+        assert!(bridge.mcp_instructions().contains("declare const tools"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_code_mode_switch_updates_tools_bus_and_config() {
+        let root = std::env::temp_dir().join(format!(
+            "local-work-dynamic-cm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join(".mcp-config.json");
+        std::fs::write(&cfg_path, r#"{ "port": 3000, "codeMode": "hybrid" }"#).unwrap();
+        std::fs::write(root.join("sample.txt"), "hello").unwrap();
+
+        let mut cfg = (*test_config(true)).clone();
+        cfg.workspace_root = root.clone();
+        cfg.config_path = cfg_path.clone();
+        let ws = WorkspaceState::new(root.clone(), Some(cfg_path.clone()));
+        let cm = CodeModeState::new(CodeMode::Hybrid, Some(cfg_path.clone()));
+        let bus = MonitorBus::new();
+        let bridge = QaqhBridge::new_with_code_mode(Arc::new(cfg), ws, cm.clone(), Arc::clone(&bus));
+        {
+            let b = bridge.clone();
+            bus.set_summary_refresher(Arc::new(move || b.refresh_bus_summary()));
+        }
+        bridge.refresh_bus_summary();
+
+        assert_eq!(bridge.list_mcp_tools().len(), 11);
+        assert_eq!(bus.snapshot().0.tool_count, 11);
+
+        // Switch dynamically to CodeMode::Only
+        cm.set(CodeMode::Only).unwrap();
+        bus.trigger_summary_refresh();
+        assert_eq!(bridge.code_mode(), CodeMode::Only);
+        assert_eq!(bridge.list_mcp_tools().len(), 2);
+        assert_eq!(bus.snapshot().0.tool_count, 2);
+        assert_eq!(
+            bus.snapshot().0.code_mode,
+            CodeMode::Only.label()
+        );
+        let direct_err = bridge
+            .call_mcp_tool("read", json!({ "path": "sample.txt" }))
+            .await
+            .unwrap_err();
+        assert_eq!(direct_err.0, -32602);
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(saved["codeMode"], json!("only"));
+
+        // Switch dynamically to CodeMode::Off
+        cm.set(CodeMode::Off).unwrap();
+        bus.trigger_summary_refresh();
+        assert_eq!(bridge.list_mcp_tools().len(), 10);
+        assert!(!bridge.mcp_instructions().contains("declare const tools"));
+        assert_eq!(
+            bridge
+                .call_mcp_tool("run_code", json!({ "code": "return 1;" }))
+                .await
+                .unwrap_err()
+                .0,
+            -32602
+        );
+
+        // Switch back to Hybrid
+        cm.set(CodeMode::Hybrid).unwrap();
+        bus.trigger_summary_refresh();
+        assert_eq!(bridge.list_mcp_tools().len(), 11);
+        let read_ok = bridge
+            .call_mcp_tool("read", json!({ "path": "sample.txt" }))
+            .await
+            .expect("read re-enabled");
+        assert_eq!(read_ok["isError"], json!(false));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_stdin_caps_yield_time_below_mcp_timeout() {
+        let bridge = test_bridge(true);
+        let clamped = bridge.normalize_tool_args(
+            "write_stdin",
+            json!({ "exec_session_id": "execs_01TEST", "yield_time_ms": 200_000 }),
+        );
+        assert_eq!(clamped["yield_time_ms"], json!(MCP_WRITE_STDIN_MAX_YIELD_MS));
+    }
+
+    #[tokio::test]
+    async fn get_workspace_returns_root_and_shell() {
+        let bridge = test_bridge(true);
+        let res = bridge
+            .call_mcp_tool("get_workspace", json!({ "include_entries": false }))
+            .await
+            .expect("get_workspace ok");
+        assert_eq!(res["isError"], json!(false));
+        let text = res["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["default_shell"], json!("bash"));
+        assert_eq!(parsed["default_pty"], json!(false));
+        assert_eq!(parsed["enable_bash"], json!(true));
+        assert!(parsed.get("workspace_root").and_then(|v| v.as_str()).is_some());
+    }
+
+    #[test]
+    fn exec_command_defaults_tty_and_timeout() {
+        let bridge = test_bridge(true);
+        let tools = bridge.list_mcp_tools();
+        let exec_def = tools
+            .iter()
+            .find(|t| t["name"] == "exec_command")
+            .expect("exec_command present");
+        assert_eq!(
+            exec_def["inputSchema"]["properties"]["tty"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            exec_def["inputSchema"]["properties"]["timeout_ms"]["default"],
+            json!(30_000)
+        );
+        let defaulted = bridge.normalize_tool_args("exec_command", json!({ "cmd": "pwd" }));
+        assert_eq!(defaulted["tty"], json!(false));
+        assert_eq!(defaulted["timeout_ms"], json!(30_000));
+
+        let explicit = bridge.normalize_tool_args(
+            "exec_command",
+            json!({ "cmd": "pwd", "tty": true, "timeout_ms": 5000 }),
+        );
+        assert_eq!(explicit["tty"], json!(true));
+        assert_eq!(explicit["timeout_ms"], json!(5000));
+    }
+
+    #[tokio::test]
+    async fn schemas_descriptions_annotations_and_dry_run_guard() {
+        let bridge = test_bridge(true);
+        let tools = bridge.list_mcp_tools();
+
+        let read_img = tools.iter().find(|t| t["name"] == "read_image").unwrap();
+        assert!(read_img["inputSchema"]["properties"].get("image_index").is_none());
+        assert_eq!(read_img["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(read_img["annotations"]["readOnlyHint"], json!(true));
+
+        let write_def = tools.iter().find(|t| t["name"] == "write").unwrap();
+        assert!(write_def["inputSchema"]["properties"].get("dry_run").is_none());
+        assert!(write_def["inputSchema"]["properties"].get("expected_hash").is_none());
+        assert_eq!(write_def["annotations"]["readOnlyHint"], json!(false));
+
+        let read_def = tools.iter().find(|t| t["name"] == "read").unwrap();
+        assert!(read_def["inputSchema"]["properties"].get("if_hash").is_none());
+        assert!(read_def["inputSchema"]["properties"]["requests"]["items"]["properties"]
+            .get("if_hash")
+            .is_none());
+
+        let patch_def = tools.iter().find(|t| t["name"] == "apply_patch").unwrap();
+        assert!(patch_def["inputSchema"]["properties"].get("dry_run").is_none());
+        let patch_desc = patch_def["description"].as_str().unwrap();
+        assert!(!patch_desc.contains("qaqh-apply-patch"));
+        assert!(patch_desc.contains("*** Begin Patch"));
+
+        let exec_def = tools.iter().find(|t| t["name"] == "exec_command").unwrap();
+        assert!(!exec_def["description"].as_str().unwrap().contains("qaqh-exec"));
+
+        let dry_res = bridge
+            .call_mcp_tool(
+                "write",
+                json!({ "path": "a.txt", "content": "hi", "dry_run": true }),
+            )
+            .await
+            .expect("returns tool error");
+        assert_eq!(dry_res["isError"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn read_image_returns_mcp_image_content_and_caps_dimension() {
+        let root = std::env::temp_dir().join(format!(
+            "local-work-read-image-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let img_path = root.join("wide.png");
+        let buf = image::RgbImage::from_fn(2200, 120, |x, _| image::Rgb([(x % 256) as u8, 80, 160]));
+        image::DynamicImage::ImageRgb8(buf)
+            .save_with_format(&img_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let mut cfg = (*test_config(false)).clone();
+        cfg.workspace_root = root.clone();
+        let ws = WorkspaceState::new(root.clone(), None);
+        let bridge = QaqhBridge::new(Arc::new(cfg), ws, MonitorBus::new());
+
+        let res = bridge
+            .call_mcp_tool("read_image", json!({ "path": "wide.png" }))
+            .await
+            .expect("read_image result");
+        assert_eq!(res["isError"], json!(false));
+
+        let content = res["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], json!("text"));
+        assert_eq!(content[1]["type"], json!("image"));
+        assert_eq!(
+            content[1]["annotations"]["audience"],
+            json!(["assistant", "user"])
+        );
+
+        let b64 = content[1]["data"].as_str().unwrap();
+        assert!(!b64.starts_with("data:"));
+        let raw = STANDARD.decode(b64).unwrap();
+        let decoded = image::load_from_memory(&raw).unwrap();
+        assert!(decoded.width().max(decoded.height()) <= MCP_IMAGE_MAX_DIMENSION);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spill_gate_suppresses_output_beyond_budget() {
+        let gate = McpExecSpillGate::default();
+        let id = ExecSessionId::new("execs_01M8GK93YHA6EN4QKRN4H0V01G".to_string());
+
+        let mut first = ExecSessionResult {
+            outcome: ToolCallOutcome::Yielded {
+                exec_session_id: id.clone(),
+            },
+            exec_session_id: Some(id.clone()),
+            output: "a".repeat(32 * 1024),
+            output_truncated: false,
+            omitted_bytes: 0,
+            exit_code: None,
+            timed_out: false,
+            cancelled: false,
+            input_bytes_written: None,
+            resource_oom: None,
+        };
+        gate.apply(&mut first);
+        assert!(!first.output_truncated);
+
+        let mut second = ExecSessionResult {
+            outcome: ToolCallOutcome::Yielded {
+                exec_session_id: id.clone(),
+            },
+            exec_session_id: Some(id.clone()),
+            output: "b".repeat(40 * 1024),
+            output_truncated: false,
+            omitted_bytes: 0,
+            exit_code: None,
+            timed_out: false,
+            cancelled: false,
+            input_bytes_written: None,
+            resource_oom: None,
+        };
+        gate.apply(&mut second);
+        assert!(second.output_truncated);
+        assert!(second.output.starts_with("[exec 模型面泄洪]"));
+
+        let mut third = ExecSessionResult {
+            outcome: ToolCallOutcome::Completed,
+            exec_session_id: Some(id.clone()),
+            output: "c".repeat(1024),
+            output_truncated: false,
+            omitted_bytes: 0,
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            input_bytes_written: None,
+            resource_oom: None,
+        };
+        gate.apply(&mut third);
+        assert!(third.output_truncated);
+        assert!(third.output.starts_with("[exec 模型面抑制]"));
+        assert!(gate.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn brief_is_stripped_before_dispatch_and_shown_in_monitor() {
+        let root = std::env::temp_dir().join(format!(
+            "local-work-brief-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("hello.txt"), "line1\nline2\n").unwrap();
+
+        let mut cfg = (*test_config(false)).clone();
+        cfg.workspace_root = root.clone();
+        let ws = WorkspaceState::new(root.clone(), None);
+        let bus = MonitorBus::new();
+        let bridge = QaqhBridge::new(Arc::new(cfg), ws, Arc::clone(&bus));
+
+        for tool in bridge.list_mcp_tools() {
+            assert!(
+                tool["inputSchema"]["properties"].get("brief").is_some(),
+                "tool {} missing brief property",
+                tool["name"]
+            );
+        }
+
+        let res = bridge
+            .call_mcp_tool(
+                "read",
+                json!({ "path": "hello.txt", "brief": "查看示例文本" }),
+            )
+            .await
+            .expect("read ok");
+        assert_eq!(res["isError"], json!(false));
+
+        let (_, events, total, _, _) = bus.snapshot();
+        assert_eq!(total, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "已读取 hello.txt");
+        assert_eq!(events[0].brief.as_deref(), Some("查看示例文本"));
+        assert_eq!(events[0].summary, "查看示例文本");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exec_stream_updates_running_card_in_place() {
+        let bus = MonitorBus::new();
+        bus.begin_tool_call(
+            "mcp-call-7",
+            "exec_command",
+            "正在运行 cargo test",
+            "运行单元测试",
+            "Tool: exec_command",
+            Some("运行单元测试".to_string()),
+            None,
+            None,
+        );
+        bus.bind_exec_session("mcp-call-7", "execs_01TEST");
+        bus.append_exec_stream("execs_01TEST", "   Compiling foo v0.1.0\n   Compiling bar v0.2.0");
+
+        let (_, events, _, _, _) = bus.snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, EventStatus::Running);
+        assert_eq!(events[0].live_line.as_deref(), Some("Compiling bar v0.2.0"));
+        assert!(events[0]
+            .output_text
+            .as_deref()
+            .unwrap()
+            .contains("Compiling foo"));
+    }
+
+    #[tokio::test]
+    async fn run_code_executes_ptc_tools_handles_errors_and_forwards_images() {
+        let root = std::env::temp_dir().join(format!(
+            "local-work-ptc-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.txt"), "alpha\nbeta\n").unwrap();
+
+        let img_path = root.join("dot.png");
+        let buf = image::RgbImage::from_fn(32, 32, |_, _| image::Rgb([10, 120, 220]));
+        image::DynamicImage::ImageRgb8(buf)
+            .save_with_format(&img_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let mut cfg = (*test_config(false)).clone();
+        cfg.workspace_root = root.clone();
+        cfg.code_mode = CodeMode::Only;
+        let ws = WorkspaceState::new(root.clone(), None);
+        let bus = MonitorBus::new();
+        let bridge = QaqhBridge::new(Arc::new(cfg), ws, Arc::clone(&bus));
+
+        let code = r#"
+            const [r1, img, bad] = await Promise.allSettled([
+                tools.read({ path: "note.txt" }),
+                tools.read_image({ path: "dot.png" }),
+                tools.read({ path: "missing.txt" }),
+            ]);
+            await tools.edit({ file_path: "note.txt", old_string: "beta", new_string: "gamma" });
+            const r2 = await tools.read({ path: "note.txt" });
+            return {
+                before: r1.status === "fulfilled" ? r1.value.text : null,
+                after: r2.text,
+                imgAttached: img.status === "fulfilled" ? img.value.image_attached : false,
+                missingErr: bad.status === "rejected" ? { name: bad.reason.name, code: bad.reason.code } : null,
+            };
+        "#;
+
+        let res = bridge
+            .call_mcp_tool(
+                "run_code",
+                json!({ "code": code, "brief": "批量读取、编辑并加载图片" }),
+            )
+            .await
+            .expect("run_code result");
+        assert_eq!(res["isError"], json!(false));
+
+        let content = res["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "text + attached image block");
+        assert_eq!(content[0]["type"], json!("text"));
+        let text = content[0]["text"].as_str().unwrap();
+        assert!(text.contains("gamma"));
+        assert!(text.contains("ToolCallError"));
+        assert!(text.contains("subcalls (5)"));
+        assert_eq!(content[1]["type"], json!("image"));
+        assert_eq!(content[1]["mimeType"], json!("image/png"));
+
+        let (_, events, total, _, _) = bus.snapshot();
+        assert_eq!(total, 1);
+        assert_eq!(events[0].title, "已执行代码 PTC");
+        assert_eq!(events[0].brief.as_deref(), Some("批量读取、编辑并加载图片"));
+        assert!(events[0].preview_image.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

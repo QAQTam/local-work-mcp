@@ -6,7 +6,7 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, WorkspaceState};
+use crate::events::{EventStatus, MonitorBus};
 
 const ACCESS_TOKEN_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const REFRESH_TOKEN_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -32,7 +33,7 @@ fn now_ms() -> u64 {
 
 fn random_token() -> String {
     let mut buf = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
@@ -86,16 +87,16 @@ struct AuthCodeRecord {
 #[derive(Clone)]
 pub struct OAuthState {
     pub config: Arc<AppConfig>,
+    pub workspace: WorkspaceState,
+    pub bus: Arc<MonitorBus>,
     tokens_path: PathBuf,
     tokens: Arc<Mutex<PersistedTokens>>,
     auth_codes: Arc<Mutex<HashMap<String, AuthCodeRecord>>>,
 }
 
 impl OAuthState {
-    pub fn new(config: Arc<AppConfig>) -> Self {
-        let tokens_path = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(".mcp-tokens.json");
+    pub fn new(config: Arc<AppConfig>, workspace: WorkspaceState, bus: Arc<MonitorBus>) -> Self {
+        let tokens_path = config.config_dir.join(".mcp-tokens.json");
         let mut persisted = PersistedTokens::default();
         if tokens_path.exists() {
             if let Ok(raw) = fs::read_to_string(&tokens_path) {
@@ -116,6 +117,8 @@ impl OAuthState {
         }
         Self {
             config,
+            workspace,
+            bus,
             tokens_path,
             tokens: Arc::new(Mutex::new(persisted)),
             auth_codes: Arc::new(Mutex::new(HashMap::new())),
@@ -126,6 +129,19 @@ impl OAuthState {
         if let Ok(json) = serde_json::to_string_pretty(store) {
             let _ = fs::write(&self.tokens_path, json);
         }
+    }
+
+    #[cfg(test)]
+    pub fn insert_test_token(&self, token: &str) {
+        let mut store = self.tokens.lock().unwrap();
+        store.access_tokens.insert(
+            token.to_string(),
+            TokenRecord {
+                client_id: self.config.client_id.clone(),
+                scope: "mcp:tools".to_string(),
+                expires_at: now_ms() + ACCESS_TOKEN_TTL_MS,
+            },
+        );
     }
 
     fn issue_tokens(&self, client_id: &str, scope: &str) -> serde_json::Value {
@@ -271,7 +287,7 @@ fn render_authorize_html(p: &AuthorizeParams, workspace: &str, error: Option<&st
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Local Gemini MCP 授权</title>
+  <title>Local Work MCP 授权</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background: #111827; color: #f9fafb; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }}
     .card {{ background: #1f2937; border: 1px solid #374151; border-radius: 12px; padding: 28px; width: 100%; max-width: 430px; box-shadow: 0 20px 40px rgba(0,0,0,0.4); }}
@@ -287,8 +303,8 @@ fn render_authorize_html(p: &AuthorizeParams, workspace: &str, error: Option<&st
 </head>
 <body>
   <div class="card">
-    <h1>授权访问本地 MCP 工作区</h1>
-    <p>应用请求连接你的本地工具（文件读写与 Bash 执行）。请输入本地终端显示的 <strong>Approval Password</strong>。</p>
+    <h1>授权访问 Local Work 本地工作区</h1>
+    <p>外部 MCP 客户端请求连接你的本地工作区工具（文件读写与终端执行）。请输入本地终端或桌面端显示的 <strong>Approval Password</strong>。</p>
     <div class="meta">
       <div><strong>Client ID:</strong> {cid}</div>
       <div><strong>Workspace:</strong> {ws}</div>
@@ -335,7 +351,7 @@ pub async fn authorize_get(
         )
             .into_response();
     }
-    let ws = state.config.workspace_root.to_string_lossy();
+    let ws = state.workspace.display();
     Html(render_authorize_html(&params, &ws, None)).into_response()
 }
 
@@ -348,7 +364,14 @@ pub async fn authorize_post(State(state): State<OAuthState>, body: Bytes) -> Res
         return (StatusCode::BAD_REQUEST, "Invalid authorization request.").into_response();
     }
     if !safe_eq(&params.password, &state.config.approval_password) {
-        let ws = state.config.workspace_root.to_string_lossy();
+        state.bus.push(
+            "oauth",
+            "OAuth 授权密码错误",
+            EventStatus::Blocked,
+            "浏览器提交的 Approval Password 不匹配",
+            format!("client_id: {}\nredirect_uri: {}", params.client_id, params.redirect_uri),
+        );
+        let ws = state.workspace.display();
         return (
             StatusCode::FORBIDDEN,
             Html(render_authorize_html(
@@ -359,6 +382,17 @@ pub async fn authorize_post(State(state): State<OAuthState>, body: Bytes) -> Res
         )
             .into_response();
     }
+
+    state.bus.push(
+        "oauth",
+        "OAuth 授权已批准",
+        EventStatus::Ok,
+        format!("已签发授权码给 {}", params.client_id),
+        format!(
+            "client_id: {}\nscope: {}\nredirect_uri: {}",
+            params.client_id, params.scope, params.redirect_uri
+        ),
+    );
 
     let code = random_token();
     {
@@ -424,6 +458,13 @@ pub async fn token_post(
     if !safe_eq(&client_id, &state.config.client_id)
         || !safe_eq(&client_secret, &state.config.client_secret)
     {
+        state.bus.push(
+            "oauth",
+            "Token 换取鉴权失败",
+            EventStatus::Blocked,
+            "OAuth Client ID 或 Client Secret 不匹配",
+            format!("client_id: {client_id}"),
+        );
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_client" }))).into_response();
     }
 
@@ -456,6 +497,13 @@ pub async fn token_post(
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_grant" }))).into_response();
             }
         }
+        state.bus.push(
+            "oauth",
+            "OAuth Token 签发成功",
+            EventStatus::Ok,
+            format!("MCP 客户端已获取 Access Token ({})", rec.scope),
+            format!("client_id: {client_id}\ngrant_type: authorization_code\nscope: {}", rec.scope),
+        );
         return Json(state.issue_tokens(&client_id, &rec.scope)).into_response();
     }
 

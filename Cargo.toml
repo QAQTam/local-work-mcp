@@ -1,25 +1,37 @@
 [package]
-name = "local-gemini-mcp"
+name = "local-work"
 version = "0.2.0"
 edition = "2021"
-description = "Lightweight local coding-agent MCP server with OAuth 2.1 and native Rustls HTTPS for Gemini App"
+description = "Lightweight local workspace MCP server with OAuth 2.1 and native Rustls HTTPS"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/QAQTam/local-work-mcp"
 
 [dependencies]
 anyhow = "1"
 axum = "0.8"
-axum-server = { version = "0.7", features = ["tls-rustls"] }
-base64 = "0.22"
+axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
-cpui = { git = "https://github.com/DEEIX-AI/cpui.git", rev = "71c1d0e96ba4ad92c22e831e66b476cf7349f4c1" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui.git", rev = "71c1d0e96ba4ad92c22e831e66b476cf7349f4c1", features = ["png"] }
 hex = "0.4"
-qaqh-protocol = { path = "D:/QAQHarness/core/crates/qaqh-protocol" }
-qaqh-tool-core = { path = "D:/QAQHarness/core/crates/qaqh-tool-core" }
-qaqh-tools = { path = "D:/QAQHarness/core/crates/qaqh-tools" }
-rand = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+oxc_allocator = "0.160.0"
+oxc_ast = "0.160.0"
+oxc_codegen = "0.160.0"
+oxc_diagnostics = "0.160.0"
+oxc_parser = "0.160.0"
+oxc_semantic = "0.160.0"
+oxc_span = "0.160.0"
+oxc_transformer = "0.160.0"
+qaqh-protocol = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "8a41d5e88a817225434dc01520964db0f87622da" }
+qaqh-tool-core = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "8a41d5e88a817225434dc01520964db0f87622da" }
+qaqh-tools = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "8a41d5e88a817225434dc01520964db0f87622da" }
+rand = "0.10"
+rquickjs = { version = "0.15.0", features = ["futures"] }
 rustls = { version = "0.23", features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
-sha2 = "0.10"
+sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
 url = "2"

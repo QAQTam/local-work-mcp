@@ -3,6 +3,7 @@ mod events;
 mod gui;
 mod mcp;
 mod oauth;
+mod ptc;
 mod qaqh_bridge;
 
 use axum::{
@@ -18,7 +19,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use config::{load_config, CliArgs};
+use config::{load_config, CliArgs, CodeModeState, WorkspaceState};
 use events::{EventStatus, MonitorBus, ServerSummary};
 use mcp::{mcp_other, mcp_post, McpAppState};
 use oauth::{
@@ -55,13 +56,24 @@ async fn log_requests(
 
 async fn run_server(
     cfg: Arc<config::AppConfig>,
+    workspace: WorkspaceState,
+    code_mode: CodeModeState,
     bus: Arc<MonitorBus>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let oauth = OAuthState::new(cfg.clone());
-    let bridge = QaqhBridge::new(cfg.workspace_root.clone(), Arc::clone(&bus));
-    let tool_count = bridge.list_mcp_tools().len();
+    let oauth = OAuthState::new(cfg.clone(), workspace.clone(), Arc::clone(&bus));
+    let bridge =
+        QaqhBridge::new_with_code_mode(Arc::clone(&cfg), workspace.clone(), code_mode.clone(), Arc::clone(&bus));
+    {
+        let bridge_for_refresh = bridge.clone();
+        bus.set_summary_refresher(Arc::new(move || bridge_for_refresh.refresh_bus_summary()));
+    }
+    let tools = bridge.list_tool_descriptors();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    let tool_names_str = tool_names.join(", ");
+    let tool_count = tools.len();
+    let active_mode = code_mode.get();
 
     let has_tls = cfg.tls_cert_path.is_some() && cfg.tls_key_path.is_some();
     let bind_ip: std::net::IpAddr = if !cfg.host.trim().is_empty() {
@@ -73,36 +85,54 @@ async fn run_server(
     };
     let addr = SocketAddr::new(bind_ip, cfg.port);
     let proto = if has_tls { "https" } else { "http" };
+    let listen_url = format!("{proto}://{addr}/mcp");
     let endpoint_url = if !cfg.public_origin.trim().is_empty() {
         format!("{}/mcp", cfg.public_origin.trim_end_matches('/'))
     } else {
-        format!("{proto}://{addr}/mcp")
+        listen_url.clone()
     };
+    let workspace_display = workspace.display();
 
     bus.set_summary(ServerSummary {
         endpoint_url: endpoint_url.clone(),
-        workspace_root: cfg.workspace_root.to_string_lossy().to_string(),
+        listen_url: listen_url.clone(),
+        workspace_root: workspace_display.clone(),
         client_id: cfg.client_id.clone(),
+        client_secret: cfg.client_secret.clone(),
         approval_password: cfg.approval_password.clone(),
+        has_tls,
+        default_shell: cfg.default_shell.clone(),
+        default_pty: cfg.default_pty,
+        code_mode: active_mode.label().to_string(),
         tool_count,
+        tools,
     });
     bus.push(
         "server",
         "服务已启动",
         EventStatus::Ok,
-        format!("{endpoint_url} ({tool_count} 个 QAQHarness 工具)"),
         format!(
-            "Endpoint: {endpoint_url}\nWorkspace: {}\nTools: {tool_count}",
-            cfg.workspace_root.display()
+            "{endpoint_url} (MCP {}, {tool_count} 个工具, shell={}, pty={}, code_mode={:?})",
+            mcp::MCP_PROTOCOL_LATEST, cfg.default_shell, cfg.default_pty, active_mode
+        ),
+        format!(
+            "Endpoint: {endpoint_url}\nListen: {listen_url}\nMCP Protocol: {} (stateless + initialize compat)\nWorkspace: {workspace_display}\nDefault Shell: {}\nDefault PTY: {}\nCode Mode: {}\nTools ({tool_count}): {tool_names_str}",
+            mcp::MCP_PROTOCOL_LATEST, cfg.default_shell, cfg.default_pty, active_mode.label()
         ),
     );
 
-    println!("\n=== Local Gemini MCP Server (Rust + QAQHarness + CPUI) ===");
+    println!("\n=== Local Work MCP Server (Rust + QAQHarness + CPUI) ===");
     println!("Listening on:      {proto}://{addr}/mcp");
     println!("Public Endpoint:   {endpoint_url}");
-    println!("Workspace Root:    {}", cfg.workspace_root.display());
-    println!("QAQHarness Tools:  {tool_count} tools loaded");
-    println!("\n--- Gemini App OAuth 配置 ---");
+    println!(
+        "MCP Protocol:      {} (stateless + initialize compat)",
+        mcp::MCP_PROTOCOL_LATEST
+    );
+    println!("Workspace Root:    {workspace_display}");
+    println!("Default Shell:     {}", cfg.default_shell);
+    println!("Default PTY:       {}", cfg.default_pty);
+    println!("QAQHarness Tools:  {tool_count} tools ({tool_names_str})");
+    println!("\n--- MCP OAuth 2.1 连接配置 ---");
     println!("OAuth 客户端 ID:   {}", cfg.client_id);
     println!("OAuth 客户端密钥: {}", cfg.client_secret);
     println!("本地授权密码:      {}", cfg.approval_password);
@@ -114,12 +144,12 @@ async fn run_server(
         bus: Arc::clone(&bus),
     };
 
-    let ws_display = cfg.workspace_root.to_string_lossy().to_string();
+    let health_workspace = workspace.clone();
     let oauth_routes = Router::new()
         .route(
             "/health",
             get(move || {
-                let ws = ws_display.clone();
+                let ws = health_workspace.display();
                 async move { Json(json!({ "ok": true, "workspaceRoot": ws })) }
             }),
         )
@@ -149,6 +179,22 @@ async fn run_server(
 
     if let (Some(cert), Some(key)) = (&cfg.tls_cert_path, &cfg.tls_key_path) {
         let tls_cfg = RustlsConfig::from_pem_file(cert, key).await?;
+        if cfg.host.trim().is_empty() {
+            let v6_addr = SocketAddr::new(
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                cfg.port,
+            );
+            let tls_v6 = tls_cfg.clone();
+            let app_v6 = app.clone();
+            tokio::spawn(async move {
+                if let Err(e) = axum_server::bind_rustls(v6_addr, tls_v6)
+                    .serve(app_v6.into_make_service())
+                    .await
+                {
+                    eprintln!("IPv6 listener ({v6_addr}) note: {e}");
+                }
+            });
+        }
         axum_server::bind_rustls(addr, tls_cfg)
             .serve(app.into_make_service())
             .await?;
@@ -163,12 +209,14 @@ async fn run_server(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = CliArgs::parse();
     let cfg = Arc::new(load_config(&args)?);
+    let workspace = WorkspaceState::new(cfg.workspace_root.clone(), Some(cfg.config_path.clone()));
+    let code_mode = CodeModeState::new(cfg.code_mode, Some(cfg.config_path.clone()));
     let bus = MonitorBus::new();
 
     if args.headless {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async {
-            if let Err(e) = run_server(cfg, bus).await {
+            if let Err(e) = run_server(cfg, workspace, code_mode, bus).await {
                 eprintln!("Server error: {e}");
                 std::process::exit(1);
             }
@@ -177,6 +225,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let bg_cfg = Arc::clone(&cfg);
+    let bg_ws = workspace.clone();
+    let bg_cm = code_mode.clone();
     let bg_bus = Arc::clone(&bus);
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Runtime::new() {
@@ -186,13 +236,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
         };
+        let err_bus = Arc::clone(&bg_bus);
         rt.block_on(async move {
-            if let Err(e) = run_server(bg_cfg, bg_bus).await {
+            if let Err(e) = run_server(bg_cfg, bg_ws, bg_cm, bg_bus).await {
                 eprintln!("Server error: {e}");
+                err_bus.push(
+                    "server",
+                    "服务启动失败",
+                    EventStatus::Error,
+                    e.to_string(),
+                    format!("Server failed to start: {e}"),
+                );
             }
         });
     });
 
-    gui::run_monitor_gui(bus)?;
+    gui::run_monitor_gui(bus, workspace, code_mode)?;
     Ok(())
 }
