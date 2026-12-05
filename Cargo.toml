@@ -23,9 +23,9 @@ oxc_parser = "0.160.0"
 oxc_semantic = "0.160.0"
 oxc_span = "0.160.0"
 oxc_transformer = "0.160.0"
-qaqh-protocol = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "8a41d5e88a817225434dc01520964db0f87622da" }
-qaqh-tool-core = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "8a41d5e88a817225434dc01520964db0f87622da" }
-qaqh-tools = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "8a41d5e88a817225434dc01520964db0f87622da" }
+qaqh-protocol = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "77b0ec1407fac8f0c6fb6544cbacf526d96f2409" }
+qaqh-tool-core = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "77b0ec1407fac8f0c6fb6544cbacf526d96f2409" }
+qaqh-tools = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "77b0ec1407fac8f0c6fb6544cbacf526d96f2409" }
 rand = "0.10"
 rquickjs = { version = "0.15.0", features = ["futures"] }
 rustls = { version = "0.23", features = ["ring"] }

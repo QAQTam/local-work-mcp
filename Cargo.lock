@@ -3405,7 +3405,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 [[package]]
 name = "qaqh-auth"
 version = "27.0.0-alpha.1"
-source = "git+https://github.com/QAQTam/QAQHarness.git?rev=8a41d5e88a817225434dc01520964db0f87622da#8a41d5e88a817225434dc01520964db0f87622da"
+source = "git+https://github.com/QAQTam/QAQHarness.git?rev=77b0ec1407fac8f0c6fb6544cbacf526d96f2409#77b0ec1407fac8f0c6fb6544cbacf526d96f2409"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -3426,7 +3426,7 @@ dependencies = [
 [[package]]
 name = "qaqh-config"
 version = "27.0.0-alpha.1"
-source = "git+https://github.com/QAQTam/QAQHarness.git?rev=8a41d5e88a817225434dc01520964db0f87622da#8a41d5e88a817225434dc01520964db0f87622da"
+source = "git+https://github.com/QAQTam/QAQHarness.git?rev=77b0ec1407fac8f0c6fb6544cbacf526d96f2409#77b0ec1407fac8f0c6fb6544cbacf526d96f2409"
 dependencies = [
  "base64",
  "chrono",
@@ -3450,7 +3450,7 @@ dependencies = [
 [[package]]
 name = "qaqh-protocol"
 version = "27.0.0-alpha.1"
-source = "git+https://github.com/QAQTam/QAQHarness.git?rev=8a41d5e88a817225434dc01520964db0f87622da#8a41d5e88a817225434dc01520964db0f87622da"
+source = "git+https://github.com/QAQTam/QAQHarness.git?rev=77b0ec1407fac8f0c6fb6544cbacf526d96f2409#77b0ec1407fac8f0c6fb6544cbacf526d96f2409"
 dependencies = [
  "bytes",
  "hex",
@@ -3463,7 +3463,7 @@ dependencies = [
 [[package]]
 name = "qaqh-sandbox"
 version = "27.0.0-alpha.1"
-source = "git+https://github.com/QAQTam/QAQHarness.git?rev=8a41d5e88a817225434dc01520964db0f87622da#8a41d5e88a817225434dc01520964db0f87622da"
+source = "git+https://github.com/QAQTam/QAQHarness.git?rev=77b0ec1407fac8f0c6fb6544cbacf526d96f2409#77b0ec1407fac8f0c6fb6544cbacf526d96f2409"
 dependencies = [
  "hex",
  "landlock",
@@ -3479,7 +3479,7 @@ dependencies = [
 [[package]]
 name = "qaqh-skills"
 version = "27.0.0-alpha.1"
-source = "git+https://github.com/QAQTam/QAQHarness.git?rev=8a41d5e88a817225434dc01520964db0f87622da#8a41d5e88a817225434dc01520964db0f87622da"
+source = "git+https://github.com/QAQTam/QAQHarness.git?rev=77b0ec1407fac8f0c6fb6544cbacf526d96f2409#77b0ec1407fac8f0c6fb6544cbacf526d96f2409"
 dependencies = [
  "include_dir",
  "serde",
@@ -3489,7 +3489,7 @@ dependencies = [
 [[package]]
 name = "qaqh-tool-core"
 version = "27.0.0-alpha.1"
-source = "git+https://github.com/QAQTam/QAQHarness.git?rev=8a41d5e88a817225434dc01520964db0f87622da#8a41d5e88a817225434dc01520964db0f87622da"
+source = "git+https://github.com/QAQTam/QAQHarness.git?rev=77b0ec1407fac8f0c6fb6544cbacf526d96f2409#77b0ec1407fac8f0c6fb6544cbacf526d96f2409"
 dependencies = [
  "anyhow",
  "hex",
@@ -3505,7 +3505,7 @@ dependencies = [
 [[package]]
 name = "qaqh-tools"
 version = "27.0.0-alpha.1"
-source = "git+https://github.com/QAQTam/QAQHarness.git?rev=8a41d5e88a817225434dc01520964db0f87622da#8a41d5e88a817225434dc01520964db0f87622da"
+source = "git+https://github.com/QAQTam/QAQHarness.git?rev=77b0ec1407fac8f0c6fb6544cbacf526d96f2409#77b0ec1407fac8f0c6fb6544cbacf526d96f2409"
 dependencies = [
  "anyhow",
  "base64",
