@@ -205,7 +205,7 @@ impl MonitorApp {
         &mut self,
         ui: &mut Ui<'_>,
         summary: &ServerSummary,
-        events: &[MonitorEvent],
+        events: &[Arc<MonitorEvent>],
         blocked: u64,
         errors: u64,
     ) {
@@ -636,11 +636,12 @@ impl MonitorApp {
             });
     }
 
-    fn render_monitor_tab(&mut self, ui: &mut Ui<'_>, events: &[MonitorEvent]) {
+    fn render_monitor_tab(&mut self, ui: &mut Ui<'_>, events: &[Arc<MonitorEvent>]) {
         let t = ui.theme();
         let query_lower = self.event_query.trim().to_lowercase();
         let filtered: Vec<&MonitorEvent> = events
             .iter()
+            .map(|ev| &**ev)
             .filter(|ev| self.status_filter.matches(ev))
             .filter(|ev| {
                 if query_lower.is_empty() {
@@ -757,6 +758,7 @@ impl MonitorApp {
                     .or_else(|| {
                         self.selected_id
                             .and_then(|id| events.iter().find(|e| e.id == id))
+                            .map(|ev| &**ev)
                     });
 
                 ui.column()

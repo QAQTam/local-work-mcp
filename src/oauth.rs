@@ -133,7 +133,7 @@ impl OAuthState {
 
     #[cfg(test)]
     pub fn insert_test_token(&self, token: &str) {
-        let mut store = self.tokens.lock().unwrap();
+        let mut store = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         store.access_tokens.insert(
             token.to_string(),
             TokenRecord {
@@ -148,7 +148,7 @@ impl OAuthState {
         let now = now_ms();
         let access_token = random_token();
         let refresh_token = random_token();
-        let mut store = self.tokens.lock().unwrap();
+        let mut store = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         store.access_tokens.insert(
             access_token.clone(),
             TokenRecord {
@@ -182,7 +182,7 @@ impl OAuthState {
         let Some(token) = auth.strip_prefix("Bearer ").map(str::trim) else {
             return false;
         };
-        let mut store = self.tokens.lock().unwrap();
+        let mut store = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         match store.access_tokens.get(token) {
             Some(rec) if rec.expires_at > now => true,
@@ -396,7 +396,7 @@ pub async fn authorize_post(State(state): State<OAuthState>, body: Bytes) -> Res
 
     let code = random_token();
     {
-        let mut codes = state.auth_codes.lock().unwrap();
+        let mut codes = state.auth_codes.lock().unwrap_or_else(|e| e.into_inner());
         codes.insert(
             code.clone(),
             AuthCodeRecord {
@@ -475,7 +475,7 @@ pub async fn token_post(
         let code_verifier = form.get("code_verifier").map(String::as_str).unwrap_or("");
 
         let rec = {
-            let mut codes = state.auth_codes.lock().unwrap();
+            let mut codes = state.auth_codes.lock().unwrap_or_else(|e| e.into_inner());
             codes.remove(code)
         };
         let Some(rec) = rec else {
@@ -510,7 +510,7 @@ pub async fn token_post(
     if grant_type == "refresh_token" {
         let refresh = form.get("refresh_token").map(String::as_str).unwrap_or("");
         let rec = {
-            let mut store = state.tokens.lock().unwrap();
+            let mut store = state.tokens.lock().unwrap_or_else(|e| e.into_inner());
             let r = store.refresh_tokens.remove(refresh);
             state.save_tokens(&store);
             r

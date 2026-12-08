@@ -4,7 +4,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_EVENTS: usize = 300;
 const MAX_STREAM_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_EVENT_TEXT_BYTES: usize = 4 * 1024;
+const MAX_EVENT_SHORT_TEXT_BYTES: usize = 512;
 const STREAM_WAKE_INTERVAL: Duration = Duration::from_millis(120);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cap_text(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    format!("{}\n…[truncated {omitted} bytes]", &text[..end])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventStatus {
@@ -101,7 +119,7 @@ pub struct MonitorBus {
 #[derive(Default)]
 struct MonitorState {
     next_id: u64,
-    events: VecDeque<MonitorEvent>,
+    events: VecDeque<Arc<MonitorEvent>>,
     summary: ServerSummary,
     total_calls: u64,
     blocked_calls: u64,
@@ -127,19 +145,20 @@ impl MonitorBus {
     }
 
     pub fn set_waker(&self, waker: cpui::Waker) {
-        let mut guard = self.waker.lock().unwrap();
+        let mut guard = lock(&self.waker);
         *guard = Some(waker);
     }
 
     fn wake(&self) {
-        if let Some(w) = self.waker.lock().unwrap().as_ref() {
+        let guard = lock(&self.waker);
+        if let Some(w) = guard.as_ref() {
             w.wake();
         }
     }
 
     pub fn set_summary(&self, summary: ServerSummary) {
         {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             st.summary = summary;
         }
         self.wake();
@@ -147,18 +166,18 @@ impl MonitorBus {
 
     pub fn set_workspace_root(&self, workspace_root: String) {
         {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             st.summary.workspace_root = workspace_root;
         }
         self.wake();
     }
 
     pub fn set_summary_refresher(&self, refresher: SummaryRefresher) {
-        *self.summary_refresher.lock().unwrap() = Some(refresher);
+        *lock(&self.summary_refresher) = Some(refresher);
     }
 
     pub fn trigger_summary_refresh(&self) {
-        let refresher = self.summary_refresher.lock().unwrap().clone();
+        let refresher = lock(&self.summary_refresher).clone();
         if let Some(cb) = refresher {
             cb();
         }
@@ -166,7 +185,7 @@ impl MonitorBus {
 
     pub fn set_tools_and_mode(&self, code_mode: String, tools: Vec<ToolDescriptor>) {
         {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             st.summary.code_mode = code_mode;
             st.summary.tool_count = tools.len();
             st.summary.tools = tools;
@@ -211,7 +230,7 @@ impl MonitorBus {
         code_delta: Option<String>,
     ) {
         {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             st.next_id += 1;
             let id = st.next_id;
             let src = source.into();
@@ -233,14 +252,14 @@ impl MonitorBus {
             } else if status == EventStatus::Error {
                 st.error_calls += 1;
             }
-            st.events.push_front(MonitorEvent {
+            st.events.push_front(Arc::new(MonitorEvent {
                 id,
                 timestamp: format_hms(),
                 source: src,
-                title: title.into(),
+                title: cap_text(title.into(), MAX_EVENT_SHORT_TEXT_BYTES),
                 status,
-                summary: summary.into(),
-                detail: detail.into(),
+                summary: cap_text(summary.into(), MAX_EVENT_SHORT_TEXT_BYTES),
+                detail: cap_text(detail.into(), MAX_EVENT_TEXT_BYTES),
                 tool_name,
                 call_id: None,
                 exec_session_id: None,
@@ -251,7 +270,7 @@ impl MonitorBus {
                 output_text,
                 code_delta,
                 preview_image: None,
-            });
+            }));
             while st.events.len() > MAX_EVENTS {
                 st.events.pop_back();
             }
@@ -272,28 +291,28 @@ impl MonitorBus {
         exec_session_id: Option<String>,
     ) {
         {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             st.next_id += 1;
             let id = st.next_id;
-            st.events.push_front(MonitorEvent {
+            st.events.push_front(Arc::new(MonitorEvent {
                 id,
                 timestamp: format_hms(),
                 source: "qaqh-tools".to_string(),
-                title: title.into(),
+                title: cap_text(title.into(), MAX_EVENT_SHORT_TEXT_BYTES),
                 status: EventStatus::Running,
-                summary: summary.into(),
-                detail: detail.into(),
+                summary: cap_text(summary.into(), MAX_EVENT_SHORT_TEXT_BYTES),
+                detail: cap_text(detail.into(), MAX_EVENT_TEXT_BYTES),
                 tool_name: Some(tool_name.to_string()),
                 call_id: Some(call_id.to_string()),
                 exec_session_id,
-                brief,
+                brief: brief.map(|b| cap_text(b, MAX_EVENT_SHORT_TEXT_BYTES)),
                 live_line: None,
                 duration_ms: None,
-                args_pretty,
+                args_pretty: args_pretty.map(|a| cap_text(a, MAX_EVENT_TEXT_BYTES)),
                 output_text: None,
                 code_delta: None,
                 preview_image: None,
-            });
+            }));
             while st.events.len() > MAX_EVENTS {
                 st.events.pop_back();
             }
@@ -302,13 +321,13 @@ impl MonitorBus {
     }
 
     pub fn bind_exec_session(&self, call_id: &str, exec_session_id: &str) {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = lock(&self.inner);
         if let Some(ev) = st
             .events
             .iter_mut()
             .find(|e| e.call_id.as_deref() == Some(call_id))
         {
-            ev.exec_session_id = Some(exec_session_id.to_string());
+            Arc::make_mut(ev).exec_session_id = Some(exec_session_id.to_string());
         }
     }
 
@@ -326,13 +345,14 @@ impl MonitorBus {
         let preview_line: String = latest_line.chars().take(100).collect();
 
         let should_wake = {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             let Some(ev) = st.events.iter_mut().find(|e| {
                 e.status == EventStatus::Running
                     && e.exec_session_id.as_deref() == Some(exec_session_id)
             }) else {
                 return;
             };
+            let ev = Arc::make_mut(ev);
             ev.live_line = Some(preview_line);
             let out = ev.output_text.get_or_insert_with(String::new);
             if !out.is_empty() && !out.ends_with('\n') {
@@ -365,12 +385,12 @@ impl MonitorBus {
     pub fn update_exec_live_line(&self, exec_session_id: &str, line: impl Into<String>) {
         let line = line.into();
         let updated = {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             if let Some(ev) = st.events.iter_mut().find(|e| {
                 e.status == EventStatus::Running
                     && e.exec_session_id.as_deref() == Some(exec_session_id)
             }) {
-                ev.live_line = Some(line);
+                Arc::make_mut(ev).live_line = Some(line);
                 true
             } else {
                 false
@@ -384,13 +404,13 @@ impl MonitorBus {
     pub fn update_call_live_line(&self, call_id: &str, line: impl Into<String>) {
         let line = line.into();
         let updated = {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             if let Some(ev) = st
                 .events
                 .iter_mut()
                 .find(|e| e.status == EventStatus::Running && e.call_id.as_deref() == Some(call_id))
             {
-                ev.live_line = Some(line);
+                Arc::make_mut(ev).live_line = Some(line);
                 true
             } else {
                 false
@@ -417,8 +437,15 @@ impl MonitorBus {
         code_delta: Option<String>,
         preview_image: Option<PreviewImage>,
     ) {
+        let title = cap_text(title, MAX_EVENT_SHORT_TEXT_BYTES);
+        let summary = cap_text(summary, MAX_EVENT_SHORT_TEXT_BYTES);
+        let detail = cap_text(detail, MAX_EVENT_TEXT_BYTES);
+        let brief = brief.map(|b| cap_text(b, MAX_EVENT_SHORT_TEXT_BYTES));
+        let args_pretty = args_pretty.map(|a| cap_text(a, MAX_EVENT_TEXT_BYTES));
+        let output_text = output_text.map(|o| cap_text(o, MAX_EVENT_TEXT_BYTES));
+        let code_delta = code_delta.map(|c| cap_text(c, MAX_EVENT_TEXT_BYTES));
         {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             match status {
                 EventStatus::Ok => st.total_calls += 1,
                 EventStatus::Blocked => {
@@ -436,6 +463,7 @@ impl MonitorBus {
                 .iter_mut()
                 .find(|e| e.call_id.as_deref() == Some(call_id))
             {
+                let ev = Arc::make_mut(ev);
                 ev.title = title;
                 ev.status = status;
                 ev.summary = summary;
@@ -454,7 +482,7 @@ impl MonitorBus {
             } else {
                 st.next_id += 1;
                 let id = st.next_id;
-                st.events.push_front(MonitorEvent {
+                st.events.push_front(Arc::new(MonitorEvent {
                     id,
                     timestamp: format_hms(),
                     source: "qaqh-tools".to_string(),
@@ -472,7 +500,7 @@ impl MonitorBus {
                     output_text,
                     code_delta,
                     preview_image,
-                });
+                }));
                 while st.events.len() > MAX_EVENTS {
                     st.events.pop_back();
                 }
@@ -483,14 +511,14 @@ impl MonitorBus {
 
     pub fn clear(&self) {
         {
-            let mut st = self.inner.lock().unwrap();
+            let mut st = lock(&self.inner);
             st.events.clear();
         }
         self.wake();
     }
 
-    pub fn snapshot(&self) -> (ServerSummary, Vec<MonitorEvent>, u64, u64, u64) {
-        let st = self.inner.lock().unwrap();
+    pub fn snapshot(&self) -> (ServerSummary, Vec<Arc<MonitorEvent>>, u64, u64, u64) {
+        let st = lock(&self.inner);
         (
             st.summary.clone(),
             st.events.iter().cloned().collect(),
