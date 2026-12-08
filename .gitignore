@@ -3,4 +3,5 @@ node_modules/
 .mcp-tokens.json
 workspace/
 certs/
+key/
 target/
