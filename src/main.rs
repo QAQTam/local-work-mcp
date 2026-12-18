@@ -54,6 +54,23 @@ async fn log_requests(
     res
 }
 
+fn bind_tcp_listener(addr: SocketAddr, only_v6: bool) -> std::io::Result<std::net::TcpListener> {
+    let domain = match addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    if addr.is_ipv6() && only_v6 {
+        socket.set_only_v6(true)?;
+    }
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
 async fn run_server(
     cfg: Arc<config::AppConfig>,
     workspace: WorkspaceState,
@@ -179,23 +196,29 @@ async fn run_server(
 
     if let (Some(cert), Some(key)) = (&cfg.tls_cert_path, &cfg.tls_key_path) {
         let tls_cfg = RustlsConfig::from_pem_file(cert, key).await?;
+        let primary_listener = bind_tcp_listener(addr, false)?;
         if cfg.host.trim().is_empty() {
             let v6_addr = SocketAddr::new(
                 std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
                 cfg.port,
             );
-            let tls_v6 = tls_cfg.clone();
-            let app_v6 = app.clone();
-            tokio::spawn(async move {
-                if let Err(e) = axum_server::bind_rustls(v6_addr, tls_v6)
-                    .serve(app_v6.into_make_service())
-                    .await
-                {
+            match bind_tcp_listener(v6_addr, true)
+                .and_then(|listener| axum_server::from_tcp_rustls(listener, tls_cfg.clone()))
+            {
+                Ok(v6_server) => {
+                    let app_v6 = app.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = v6_server.serve(app_v6.into_make_service()).await {
+                            eprintln!("IPv6 listener ({v6_addr}) note: {e}");
+                        }
+                    });
+                }
+                Err(e) => {
                     eprintln!("IPv6 listener ({v6_addr}) note: {e}");
                 }
-            });
+            }
         }
-        axum_server::bind_rustls(addr, tls_cfg)
+        axum_server::from_tcp_rustls(primary_listener, tls_cfg)?
             .serve(app.into_make_service())
             .await?;
     } else {
