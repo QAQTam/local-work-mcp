@@ -1,5 +1,4 @@
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use qaqh_protocol::{ExecOutputSource, ExecSessionState};
+use qaqh_protocol::{ExecOutputSource, ExecSessionState, ExecStopReason};
 use qaqh_tool_core::permission::PermissionLevel;
 use qaqh_tool_core::tool_api::{
     CancellationToken, ExecCommandRequest, ExecCommandResult, ExecSessionHost, ResourceOomFact,
@@ -7,7 +6,7 @@ use qaqh_tool_core::tool_api::{
     WriteStdinRequest,
 };
 use qaqh_tool_core::v2::{ErrorDetail, ErrorStage, NativeToolRegistry, ToolErrorCode, ToolFailure, V3ToolFailure};
-use qaqh_tool_core::{ExecProgressSender, ExecSessionId, ToolCallOutcome, ToolImage, ToolRisk};
+use qaqh_tool_core::{ExecProgressSender, ExecSessionId, ToolCallOutcome, ToolRisk};
 use qaqh_tools::permission::ToolCategory;
 use qaqh_tools::process::exec_session::capture::ExecOutputWatermark;
 use qaqh_tools::process::exec_session::{
@@ -20,24 +19,23 @@ use qaqh_tools::workspace::registration::build_session_tool_surface;
 use qaqh_tools::workspace::todo::MemoryTodoHost;
 use qaqh_tools::workspace::ToolManager;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, CodeMode, CodeModeState, WorkspaceState};
-use crate::events::{EventStatus, MonitorBus, PreviewImage, ToolDescriptor};
-use crate::ptc::{
+use crate::events::{EventStatus, MonitorBus, ToolDescriptor};
+use crate::jobs::JobRegistry;
+use qaqh_tools::ptc::{
     render_ptc_sdk_instructions, PtcEngine, PtcToolDecl, RunFailureKind, RunOptions, RunOutcome,
     SandboxLimits, ToolHost,
 };
 
-const FILTERED_META_TOOLS: &[&str] = &["ask", "tool_search", "tool_call", "search"];
+const FILTERED_META_TOOLS: &[&str] = &["ask", "tool_search", "tool_call", "search", "read_image"];
 const CORE_MCP_TOOLS: &[&str] = &[
     "get_workspace",
     "read",
-    "read_image",
     "edit",
     "write",
     "apply_patch",
@@ -45,18 +43,25 @@ const CORE_MCP_TOOLS: &[&str] = &[
     "grep",
     "exec_command",
     "write_stdin",
+    "job_wait",
+    "job_ctl",
 ];
-const BASH_TOOLS: &[&str] = &["exec_command", "write_stdin"];
-const MCP_IMAGE_MAX_DIMENSION: u32 = 1600;
-const MCP_IMAGE_MAX_BASE64_BYTES: usize = 2 * 1024 * 1024;
+const BASH_TOOLS: &[&str] = &["exec_command", "write_stdin", "job_wait", "job_ctl"];
+const DEFAULT_MCP_SESSION_ID: &str = "local-work-mcp-session";
+const MAX_PTC_SESSIONS: usize = 16;
+const MCP_RUN_CODE_MAX_REPORT_CHARS: usize = 24_000;
 const MCP_EXEC_MODEL_FACE_BUDGET_BYTES: u64 = 64 * 1024;
-const MCP_EXEC_SPILL_TAIL_CHARS: usize = 1024;
-const MCP_WRITE_STDIN_MAX_YIELD_MS: u64 = 45_000;
+const MCP_EXEC_SPILL_TAIL_CHARS: usize = 1500;
+const MCP_WRITE_STDIN_MAX_YIELD_MS: u64 = 40_000;
+const MCP_JOB_WAIT_DEFAULT_MS: u64 = 25_000;
+const MCP_JOB_WAIT_MAX_MS: u64 = 40_000;
 const MCP_RUN_CODE_DEFAULT_TIMEOUT_MS: u64 = 25_000;
-const MCP_RUN_CODE_MAX_TIMEOUT_MS: u64 = 45_000;
+const MCP_RUN_CODE_MAX_TIMEOUT_MS: u64 = 40_000;
+const PTC_BUDGET_SAFETY_MARGIN_MS: u64 = 2_000;
 
 struct BusExecPublisher {
     bus: Arc<MonitorBus>,
+    jobs: JobRegistry,
 }
 
 impl std::fmt::Debug for BusExecPublisher {
@@ -67,6 +72,7 @@ impl std::fmt::Debug for BusExecPublisher {
 
 impl ExecSessionPublisher for BusExecPublisher {
     fn upsert(&self, view: ExecSessionView) {
+        self.jobs.upsert(&view);
         if let Some(call_id) = view.origin_call_id.as_deref() {
             self.bus.bind_exec_session(call_id, view.id.as_str());
         }
@@ -82,10 +88,12 @@ impl ExecSessionPublisher for BusExecPublisher {
         _watermark: &ExecOutputWatermark,
         _stream_dropped_bytes: u64,
     ) {
+        self.jobs.append_output(exec_session_id.as_str(), &text);
         self.bus.append_exec_stream(exec_session_id.as_str(), &text);
     }
 
-    fn finish(&self, view: ExecSessionView, _transcript: String, _truncated: bool) {
+    fn finish(&self, view: ExecSessionView, transcript: String, _truncated: bool) {
+        self.jobs.finish(&view, &transcript);
         let exit_msg = match view.state {
             ExecSessionState::Exited { exit_code } => format!("进程已退出 (exit={exit_code})"),
             _ => format!("进程状态: {:?}", view.state),
@@ -101,18 +109,56 @@ struct ExecSessionBudget {
     spilled: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct McpExecSpillGate {
     sessions: Mutex<HashMap<String, ExecSessionBudget>>,
+    jobs: Option<JobRegistry>,
+}
+
+impl Default for McpExecSpillGate {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            jobs: None,
+        }
+    }
 }
 
 impl McpExecSpillGate {
+    fn with_jobs(jobs: JobRegistry) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            jobs: Some(jobs),
+        }
+    }
+
     fn tail_chars(text: &str, max_chars: usize) -> String {
         let count = text.chars().count();
         if count <= max_chars {
             return text.to_string();
         }
         text.chars().skip(count - max_chars).collect()
+    }
+
+    fn highlights_block(&self, exec_session_id: &str) -> String {
+        let Some(snap) = self.jobs.as_ref().and_then(|j| j.get(exec_session_id)) else {
+            return String::new();
+        };
+        if snap.error_highlights.is_empty() {
+            return String::new();
+        }
+        let sample = snap
+            .error_highlights
+            .iter()
+            .rev()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\nKey error/warning lines captured:\n{sample}\n")
     }
 
     fn apply(&self, result: &mut ExecSessionResult) {
@@ -122,7 +168,11 @@ impl McpExecSpillGate {
         let is_terminal = !matches!(result.outcome, ToolCallOutcome::Yielded { .. });
         let frame_bytes = result.output.len() as u64;
         if frame_bytes == 0 {
-            if is_terminal {
+            if !is_terminal {
+                result.output = format!(
+                    "[job {exec_session_id} running in background — call job_wait({{ job_id: \"{exec_session_id}\" }}) to continue waiting (<=40s/call) or job_ctl({{ action: \"logs\", job_id: \"{exec_session_id}\" }})]"
+                );
+            } else {
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -171,15 +221,22 @@ impl McpExecSpillGate {
         };
 
         match verdict {
-            Verdict::Direct => {}
+            Verdict::Direct => {
+                if !is_terminal {
+                    result.output.push_str(&format!(
+                        "\n[job {exec_session_id} still running — call job_wait({{ job_id: \"{exec_session_id}\" }}) to wait (<=40s/call) or job_ctl({{ action: \"logs\", job_id: \"{exec_session_id}\" }}) for full logs]"
+                    ));
+                }
+            }
             Verdict::Spilled {
                 delivered_bytes,
                 produced_bytes,
                 withheld_bytes,
             } => {
                 let tail = Self::tail_chars(&result.output, MCP_EXEC_SPILL_TAIL_CHARS);
+                let highlights = self.highlights_block(exec_session_id.as_str());
                 result.output = format!(
-                    "[exec 模型面泄洪] 会话 {exec_session_id} 输出累计超过 {} KiB 预算（已投递 {delivered_bytes} B，累计产出 {produced_bytes} B，本次截留 {withheld_bytes} B），后续大流量输出将被抑制。末尾片段：\n{tail}",
+                    "[exec output spooled to disk] job {exec_session_id} exceeded {} KiB inline budget (delivered {delivered_bytes} B, produced {produced_bytes} B, spooled {withheld_bytes} B). Full lossless log is preserved — inspect with job_ctl({{ action: \"logs\", job_id: \"{exec_session_id}\", grep: \"error\" }}).{highlights}\nTail:\n{tail}",
                     MCP_EXEC_MODEL_FACE_BUDGET_BYTES / 1024
                 );
                 result.output_truncated = true;
@@ -190,13 +247,14 @@ impl McpExecSpillGate {
                 produced_bytes,
                 withheld_bytes,
             } => {
-                let tail = Self::tail_chars(&result.output, MCP_EXEC_SPILL_TAIL_CHARS / 2);
+                let tail = Self::tail_chars(&result.output, MCP_EXEC_SPILL_TAIL_CHARS);
+                let highlights = self.highlights_block(exec_session_id.as_str());
                 let exit_note = result
                     .exit_code
                     .map(|code| format!(", exit_code={code}"))
                     .unwrap_or_default();
                 result.output = format!(
-                    "[exec 模型面抑制] 会话 {exec_session_id} 处于泄洪抑制状态（已投递 {delivered_bytes} B，累计产出 {produced_bytes} B，本次抑制 {withheld_bytes} B{exit_note}）。末尾片段：\n{tail}"
+                    "[exec output spooled to disk] job {exec_session_id} inline stream compacted (delivered {delivered_bytes} B, produced {produced_bytes} B, spooled {withheld_bytes} B{exit_note}). Full lossless log available via job_ctl({{ action: \"logs\", job_id: \"{exec_session_id}\", tail_lines: 100 }}).{highlights}\nTail:\n{tail}"
                 );
                 result.output_truncated = true;
                 result.omitted_bytes = result.omitted_bytes.saturating_add(withheld_bytes);
@@ -261,7 +319,7 @@ impl ExecSessionHost for ManagerExecHost {
                     timeout_ms: request.timeout_ms,
                     yield_time_ms: request.yield_time_ms,
                     max_output_bytes: request.max_output_chars as usize * 4,
-                    cancellation: Arc::new(AtomicBool::new(false)),
+                    cancellation: context.cancellation.shared_flag(),
                     sandbox_spec: request.sandbox_spec,
                 },
                 Arc::clone(&self.publisher),
@@ -284,7 +342,7 @@ impl ExecSessionHost for ManagerExecHost {
                 chars: request.chars,
                 yield_time_ms: request.yield_time_ms,
                 max_output_bytes: request.max_output_chars as usize * 4,
-                cancellation: Arc::new(AtomicBool::new(false)),
+                cancellation: context.cancellation.shared_flag(),
             })
             .map_err(|error| ToolError::new(ToolErrorKind::Execution, error.message))?;
         self.spill_gate.apply(&mut result);
@@ -292,12 +350,56 @@ impl ExecSessionHost for ManagerExecHost {
     }
 }
 
+struct PtcSessionPool {
+    engines: HashMap<String, PtcEngine>,
+    order: VecDeque<String>,
+}
+
+impl PtcSessionPool {
+    fn new() -> Self {
+        Self {
+            engines: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get_or_spawn(&mut self, session_id: &str) -> PtcEngine {
+        if let Some(engine) = self.engines.get(session_id) {
+            if let Some(pos) = self.order.iter().position(|s| s == session_id) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(session_id.to_string());
+            return engine.clone();
+        }
+        while self.engines.len() >= MAX_PTC_SESSIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.engines.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let engine = PtcEngine::spawn(SandboxLimits::default());
+        self.engines.insert(session_id.to_string(), engine.clone());
+        self.order.push_back(session_id.to_string());
+        engine
+    }
+
+    fn remove(&mut self, session_id: &str) {
+        self.engines.remove(session_id);
+        if let Some(pos) = self.order.iter().position(|s| s == session_id) {
+            self.order.remove(pos);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct QaqhBridge {
     manager: Arc<Mutex<ToolManager>>,
     registry: NativeToolRegistry,
+    exec_manager: Arc<ExecSessionManager>,
     exec_host: Arc<dyn ExecSessionHost>,
-    ptc: PtcEngine,
+    jobs: JobRegistry,
+    ptc_sessions: Arc<Mutex<PtcSessionPool>>,
     workspace: WorkspaceState,
     bus: Arc<MonitorBus>,
     call_seq: Arc<AtomicU64>,
@@ -331,20 +433,23 @@ impl QaqhBridge {
         let todo_host = Arc::new(MemoryTodoHost::default());
         let surface = build_session_tool_surface(todo_host, Vec::new());
         let exec_manager = Arc::new(ExecSessionManager::new());
+        let jobs = JobRegistry::new();
         let publisher: Arc<dyn ExecSessionPublisher> = Arc::new(BusExecPublisher {
             bus: Arc::clone(&bus),
+            jobs: jobs.clone(),
         });
         let exec_host: Arc<dyn ExecSessionHost> = Arc::new(ManagerExecHost {
-            manager: exec_manager,
+            manager: Arc::clone(&exec_manager),
             publisher,
-            spill_gate: McpExecSpillGate::default(),
+            spill_gate: McpExecSpillGate::with_jobs(jobs.clone()),
         });
-        let ptc = PtcEngine::spawn(SandboxLimits::default());
         Self {
             manager: surface.manager,
             registry: surface.registry,
+            exec_manager,
             exec_host,
-            ptc,
+            jobs,
+            ptc_sessions: Arc::new(Mutex::new(PtcSessionPool::new())),
             workspace,
             bus,
             call_seq: Arc::new(AtomicU64::new(1)),
@@ -356,6 +461,21 @@ impl QaqhBridge {
             exec_timeout_ms: config.exec_timeout_ms,
             code_mode,
         }
+    }
+
+    fn ptc_engine_for(&self, session_id: &str) -> PtcEngine {
+        self.ptc_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_spawn(session_id)
+    }
+
+    pub fn drop_session(&self, session_id: &str) {
+        self.ptc_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        let _ = self.exec_manager.shutdown_session(session_id);
     }
 
     #[cfg(test)]
@@ -412,7 +532,7 @@ impl QaqhBridge {
                     "default": MCP_RUN_CODE_DEFAULT_TIMEOUT_MS,
                     "minimum": 250,
                     "maximum": MCP_RUN_CODE_MAX_TIMEOUT_MS,
-                    "description": "Watchdog wall-clock budget in ms (default 25000, max 45000 to stay inside 60s MCP request timeouts)."
+                    "description": "Watchdog wall-clock budget in ms (default 25000, max 40000 to stay safely inside 60s cloud MCP timeouts)."
                 },
                 "reset": {
                     "type": "boolean",
@@ -429,8 +549,161 @@ impl QaqhBridge {
         })
     }
 
-    fn run_code_description() -> &'static str {
-        "Execute an async TypeScript/JavaScript function body in an isolated QuickJS sandbox (`oxc` TS-strip + `rquickjs`). Inside `code`, call `await tools.<name>(args)`, share data across turns via `state`, run parallel reads via `Promise.all`/`Promise.allSettled`, and catch typed `ToolCallError { tool, stage, code, retryable, detail, hint }`. Cuts multi-step MCP round-trips."
+    fn compact_ptc_signature(decl: &PtcToolDecl) -> String {
+        let required: HashSet<&str> = decl
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let mut fields: Vec<String> = decl
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|props| {
+                let mut keys: Vec<&String> = props
+                    .keys()
+                    .filter(|k| k.as_str() != "brief")
+                    .collect();
+                keys.sort_by_key(|k| (!required.contains(k.as_str()), k.as_str()));
+                keys.into_iter()
+                    .take(6)
+                    .map(|k| {
+                        if required.contains(k.as_str()) {
+                            k.clone()
+                        } else {
+                            format!("{k}?")
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(total) = decl
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|p| p.keys().filter(|k| k.as_str() != "brief").count())
+        {
+            if total > fields.len() {
+                fields.push("…".to_string());
+            }
+        }
+        format!("tools.{}({{{}}})", decl.name, fields.join(", "))
+    }
+
+    fn run_code_description(&self) -> String {
+        let mut decls = self.ptc_tool_decls();
+        decls.sort_by(|a, b| a.name.cmp(&b.name));
+        let sigs: Vec<String> = decls.iter().map(Self::compact_ptc_signature).collect();
+        format!(
+            "Execute an async TypeScript/JavaScript function body in an isolated QuickJS sandbox (`oxc` TS-strip + `rquickjs`). Inside `code`, call `await tools.<name>(args)`, share data across turns via `state` (preserved across normal JS/ToolCallError exceptions; pass `reset: true` to clear), run parallel reads via `Promise.all`/`Promise.allSettled`, and catch typed `ToolCallError {{ tool, stage, code, retryable, detail, hint }}`. Cuts multi-step cloud MCP round-trips; subcall waits auto-clamp to remaining timeout_ms (<=40s). Available `tools`: {}",
+            sigs.join("; ")
+        )
+    }
+
+    fn job_wait_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Single background job/exec_session_id to wait on."
+                },
+                "job_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Wait on multiple background jobs concurrently."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["any", "all"],
+                    "default": "any",
+                    "description": "Whether to return as soon as any job completes/matches (`any`, default) or wait for all (`all`)."
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "default": MCP_JOB_WAIT_DEFAULT_MS,
+                    "minimum": 250,
+                    "maximum": MCP_JOB_WAIT_MAX_MS,
+                    "description": "Max wait window for THIS request in ms (default 25000, hard cap 40000 to stay safely inside 60s cloud timeouts). Does NOT kill jobs when wait_ms elapses."
+                },
+                "until_regex": {
+                    "type": "string",
+                    "description": "Optional regex; wake early as soon as any awaited job outputs a matching line (e.g. 'Listening on|Compiled')."
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "default": 30,
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "Number of recent log lines to include per job."
+                },
+                "brief": {
+                    "type": "string",
+                    "description": "Optional short summary (<=30 chars) of what this call is doing, shown in the local monitor UI."
+                }
+            },
+            "additionalProperties": false
+        })
+    }
+
+    fn job_wait_description() -> &'static str {
+        "Wait for one or more long-running background `exec_command` jobs (`exec_session_id` / `job_id`) to finish or match `until_regex`. Safe under 60s cloud timeouts (each call caps wait_ms at 40s and never kills running jobs); call again to keep waiting. Works even if a job finished minutes ago."
+    }
+
+    fn job_ctl_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "logs", "kill"],
+                    "description": "`list`: list active/recent jobs; `logs`: read or grep full lossless disk log of a job; `kill`: stop a running job."
+                },
+                "job_id": {
+                    "type": "string",
+                    "description": "Target job_id (required for `logs` and `kill`)."
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "default": 80,
+                    "minimum": 1,
+                    "maximum": 500,
+                    "description": "For `logs`: return last N lines when neither `from_line` nor `grep` is set."
+                },
+                "from_line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "For `logs`: 1-based start line for paginated reading."
+                },
+                "max_lines": {
+                    "type": "integer",
+                    "default": 120,
+                    "minimum": 1,
+                    "maximum": 500,
+                    "description": "For `logs`: max lines to return for `from_line` or `grep`."
+                },
+                "grep": {
+                    "type": "string",
+                    "description": "For `logs`: case-insensitive regex filter over the full lossless job log."
+                },
+                "include_finished": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "For `list`: include recently finished jobs (default true)."
+                },
+                "brief": {
+                    "type": "string",
+                    "description": "Optional short summary (<=30 chars) of what this call is doing, shown in the local monitor UI."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        })
+    }
+
+    fn job_ctl_description() -> &'static str {
+        "Manage background `exec_command` jobs: `list` active/recent jobs (recovers ids after any timeout/disconnect), `logs` to read/grep full lossless on-disk logs (never lost to truncation), or `kill` a running job."
     }
 
     fn ptc_tool_decls(&self) -> Vec<PtcToolDecl> {
@@ -438,8 +711,22 @@ impl QaqhBridge {
         if self.is_ptc_subtool_exposed("get_workspace") {
             decls.push(PtcToolDecl {
                 name: "get_workspace".to_string(),
-                description: Self::get_workspace_description().to_string(),
+                description: self.get_workspace_description(),
                 input_schema: Self::get_workspace_schema(),
+            });
+        }
+        if self.is_ptc_subtool_exposed("job_wait") {
+            decls.push(PtcToolDecl {
+                name: "job_wait".to_string(),
+                description: Self::job_wait_description().to_string(),
+                input_schema: Self::job_wait_schema(),
+            });
+        }
+        if self.is_ptc_subtool_exposed("job_ctl") {
+            decls.push(PtcToolDecl {
+                name: "job_ctl".to_string(),
+                description: Self::job_ctl_description().to_string(),
+                input_schema: Self::job_ctl_schema(),
             });
         }
         for def in self.registry.tool_defs() {
@@ -483,8 +770,13 @@ impl QaqhBridge {
         })
     }
 
-    fn get_workspace_description() -> &'static str {
-        "Get the active local workspace root directory, OS, default shell, and top-level directory entries. Call this first when starting a task before using file or exec tools."
+    fn get_workspace_description(&self) -> String {
+        format!(
+            "Get the active local workspace root directory, OS, default shell, and top-level directory entries. Current active workspace: `{}` (os={}, default_shell={}).",
+            self.workspace.display(),
+            std::env::consts::OS,
+            self.default_shell
+        )
     }
 
     fn inject_brief_property(params: &mut Value) {
@@ -528,21 +820,6 @@ impl QaqhBridge {
                             );
                         }
                     }
-                }
-            }
-            "read_image" => {
-                if let Some(obj) = params.as_object_mut() {
-                    if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
-                        props.remove("image_index");
-                        if let Some(path_obj) = props.get_mut("path").and_then(|p| p.as_object_mut())
-                        {
-                            path_obj.insert(
-                                "description".to_string(),
-                                json!("Local image file path (png, jpg, jpeg, webp, gif; relative to workspace root or absolute)."),
-                            );
-                        }
-                    }
-                    obj.insert("required".to_string(), json!(["path"]));
                 }
             }
             "read" => {
@@ -596,8 +873,7 @@ impl QaqhBridge {
 
     fn patch_tool_description(&self, name: &str, original: String) -> String {
         match name {
-            "read" => "Read text file(s) with line numbers; supports batching up to 8 via `requests`. For image files (.png, .jpg, .jpeg, .webp, .gif), use `read_image` instead.".to_string(),
-            "read_image" => "Load a local image file (png, jpg, jpeg, webp, gif) into visual context as an MCP image content block.".to_string(),
+            "read" => "Read text file(s) with line numbers; supports batching up to 8 via `requests`.".to_string(),
             "apply_patch" => "Apply a structured patch wrapped in `*** Begin Patch` ... `*** End Patch` using `*** Update File: <path>`, `*** Add File: <path>`, `*** Delete File: <path>`, bare `@@` hunk headers (not unified `@@ -1,2 +1,2 @@`), and ` `/`+`/`-` line prefixes. Atomic pre-check.".to_string(),
             "exec_command" => {
                 let pty_note = if self.default_pty {
@@ -607,17 +883,17 @@ impl QaqhBridge {
                 };
                 if self.exec_timeout_ms > 0 {
                     format!(
-                        "Run a shell command ({pty_note}; default hard timeout {}ms). Returns `exec_session_id` if still running; use `write_stdin` to poll output.",
+                        "Run a shell command ({pty_note}; `yield_time_ms` <=30s controls THIS HTTP wait; background `timeout_ms` defaults to {}ms). Long commands safely detach and return `exec_session_id` (job_id) with full disk logging — use `job_wait` to wait across 60s boundaries and `job_ctl` to inspect/grep logs or kill.",
                         self.exec_timeout_ms
                     )
                 } else {
                     format!(
-                        "Run a shell command ({pty_note}). Returns `exec_session_id` if still running; use `write_stdin` to poll output."
+                        "Run a shell command ({pty_note}; `yield_time_ms` <=30s controls THIS HTTP wait). Long commands safely detach and return `exec_session_id` (job_id) with full disk logging — use `job_wait` to wait across 60s boundaries and `job_ctl` to inspect/grep logs or kill."
                     )
                 }
             }
             "write_stdin" => format!(
-                "Poll output from or send input to a running `exec_session_id` (poll wait capped at {MCP_WRITE_STDIN_MAX_YIELD_MS}ms for MCP timeout safety). Sending non-empty `chars` requires the session to have been started with `tty: true`; with `tty: false`, only empty `chars` (polling) or `\\u0003` (Ctrl-C) is supported."
+                "Send stdin keystrokes to a running `exec_session_id` (or poll with empty `chars`, capped at {MCP_WRITE_STDIN_MAX_YIELD_MS}ms). For waiting on non-interactive long jobs, prefer `job_wait` and `job_ctl`. Sending non-empty `chars` requires `tty: true`; with `tty: false`, only empty `chars` or `\\u0003` (Ctrl-C) is supported."
             ),
             _ => original,
         }
@@ -640,6 +916,24 @@ impl QaqhBridge {
                 "destructiveHint": true,
                 "idempotentHint": false,
                 "openWorldHint": true
+            });
+        }
+        if name == "job_wait" {
+            return json!({
+                "title": "Wait for Background Job(s)",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            });
+        }
+        if name == "job_ctl" {
+            return json!({
+                "title": "Manage Background Jobs",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
             });
         }
         let snapshot = self.registry.snapshot();
@@ -740,15 +1034,6 @@ impl QaqhBridge {
                 };
                 ("正在读取", "已读取", "读取失败", "读取被拦截", tgt)
             }
-            "read_image" => {
-                let tgt = args
-                    .get("path")
-                    .or_else(|| args.get("file_path"))
-                    .and_then(Value::as_str)
-                    .map(Self::short_path)
-                    .unwrap_or_else(|| "图片".to_string());
-                ("正在查看图片", "已查看图片", "查看图片失败", "查看图片被拦截", tgt)
-            }
             "edit" => {
                 let tgt = args
                     .get("file_path")
@@ -818,6 +1103,32 @@ impl QaqhBridge {
                 } else {
                     ("正在等待终端输出", "已获取终端输出", "等待终端失败", "终端轮询被拦截", String::new())
                 }
+            }
+            "job_wait" => {
+                let tgt = args
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .map(|s| Self::compact_text(s, 24))
+                    .or_else(|| {
+                        args.get("job_ids")
+                            .and_then(Value::as_array)
+                            .map(|a| format!("{} 个任务", a.len()))
+                    })
+                    .unwrap_or_else(|| "后台任务".to_string());
+                ("正在等待任务", "任务等待返回", "等待任务失败", "等待任务被拦截", tgt)
+            }
+            "job_ctl" => {
+                let act = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list");
+                let tgt = match act {
+                    "list" => "任务列表".to_string(),
+                    "logs" => "任务日志".to_string(),
+                    "kill" => "终止任务".to_string(),
+                    other => other.to_string(),
+                };
+                ("正在管理任务", "已处理任务", "管理任务失败", "管理任务被拦截", tgt)
             }
             "delete" => {
                 let tgt = args
@@ -893,6 +1204,11 @@ impl QaqhBridge {
                 {
                     obj.insert("timeout_ms".to_string(), json!(self.exec_timeout_ms));
                 }
+                if let Some(ms) = obj.get("yield_time_ms").and_then(Value::as_u64) {
+                    if ms > 30_000 {
+                        obj.insert("yield_time_ms".to_string(), json!(30_000));
+                    }
+                }
             }
         } else if name == "write_stdin" {
             if let Some(obj) = args.as_object_mut() {
@@ -902,109 +1218,83 @@ impl QaqhBridge {
                     }
                 }
             }
-        }
-        args
-    }
-
-    fn strip_data_url_prefix(data: &str) -> &str {
-        if let Some(rest) = data.strip_prefix("data:") {
-            if let Some(idx) = rest.find(";base64,") {
-                return &rest[idx + ";base64,".len()..];
-            }
-        }
-        data
-    }
-
-    fn encode_png_within_budget(img: &image::DynamicImage) -> Option<Vec<u8>> {
-        let mut out = Cursor::new(Vec::new());
-        img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-        let bytes = out.into_inner();
-        (bytes.len().div_ceil(3) * 4 <= MCP_IMAGE_MAX_BASE64_BYTES).then_some(bytes)
-    }
-
-    fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
-        let rgb = img.to_rgb8();
-        let (width, height) = rgb.dimensions();
-        let mut out = Cursor::new(Vec::new());
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-        encoder
-            .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
-            .ok()?;
-        Some(out.into_inner())
-    }
-
-    fn make_preview_image(img: &image::DynamicImage) -> PreviewImage {
-        let thumb = if img.width().max(img.height()) > 360 {
-            img.resize(360, 360, image::imageops::FilterType::Triangle)
-        } else {
-            img.clone()
-        };
-        let rgba = thumb.to_rgba8();
-        let (width, height) = rgba.dimensions();
-        PreviewImage {
-            width,
-            height,
-            rgba: Arc::from(rgba.into_raw()),
-        }
-    }
-
-    fn adapt_mcp_image(
-        img: &ToolImage,
-    ) -> (String, String, Option<(u32, u32)>, Option<PreviewImage>) {
-        let clean_b64 = Self::strip_data_url_prefix(img.data.trim());
-        let Ok(raw) = STANDARD.decode(clean_b64) else {
-            return (clean_b64.to_string(), img.mime_type.clone(), None, None);
-        };
-        let Ok(decoded) = image::load_from_memory(&raw) else {
-            return (clean_b64.to_string(), img.mime_type.clone(), None, None);
-        };
-        let preview = Some(Self::make_preview_image(&decoded));
-        let (w, h) = (decoded.width(), decoded.height());
-        if w.max(h) <= MCP_IMAGE_MAX_DIMENSION && clean_b64.len() <= MCP_IMAGE_MAX_BASE64_BYTES {
-            return (
-                clean_b64.to_string(),
-                img.mime_type.clone(),
-                Some((w, h)),
-                preview,
-            );
-        }
-
-        let resized = if w.max(h) > MCP_IMAGE_MAX_DIMENSION {
-            decoded.resize(
-                MCP_IMAGE_MAX_DIMENSION,
-                MCP_IMAGE_MAX_DIMENSION,
-                image::imageops::FilterType::Triangle,
-            )
-        } else {
-            decoded
-        };
-        let (nw, nh) = (resized.width(), resized.height());
-
-        if let Some(png) = Self::encode_png_within_budget(&resized) {
-            return (
-                STANDARD.encode(&png),
-                "image/png".to_string(),
-                Some((nw, nh)),
-                preview,
-            );
-        }
-        for quality in [85u8, 75, 60] {
-            if let Some(jpeg) = Self::encode_jpeg(&resized, quality) {
-                if jpeg.len().div_ceil(3) * 4 <= MCP_IMAGE_MAX_BASE64_BYTES || quality == 60 {
-                    return (
-                        STANDARD.encode(&jpeg),
-                        "image/jpeg".to_string(),
-                        Some((nw, nh)),
-                        preview,
+        } else if name == "job_wait" {
+            if let Some(obj) = args.as_object_mut() {
+                if let Some(ms) = obj.get("wait_ms").and_then(Value::as_u64) {
+                    obj.insert(
+                        "wait_ms".to_string(),
+                        json!(ms.clamp(250, MCP_JOB_WAIT_MAX_MS)),
                     );
                 }
             }
         }
-        (
-            clean_b64.to_string(),
-            img.mime_type.clone(),
-            Some((w, h)),
-            preview,
+        args
+    }
+
+    fn clamp_args_to_ptc_budget(name: &str, mut args: Value, deadline: Instant) -> Value {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let usable_ms = remaining_ms.saturating_sub(PTC_BUDGET_SAFETY_MARGIN_MS);
+        let Some(obj) = args.as_object_mut() else {
+            return args;
+        };
+        match name {
+            "exec_command" => {
+                let requested = obj
+                    .get("yield_time_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10_000);
+                let clamped = requested.min(usable_ms.max(250)).clamp(250, 30_000);
+                obj.insert("yield_time_ms".to_string(), json!(clamped));
+            }
+            "job_wait" => {
+                let requested = obj
+                    .get("wait_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(MCP_JOB_WAIT_DEFAULT_MS);
+                let clamped = requested
+                    .min(usable_ms.max(250))
+                    .clamp(250, MCP_JOB_WAIT_MAX_MS);
+                obj.insert("wait_ms".to_string(), json!(clamped));
+            }
+            "write_stdin" => {
+                let has_chars = obj
+                    .get("chars")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let (min_ms, max_ms, default_ms) = if has_chars {
+                    (250, 30_000, 250)
+                } else {
+                    (5_000, MCP_WRITE_STDIN_MAX_YIELD_MS, 5_000)
+                };
+                let requested = obj
+                    .get("yield_time_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default_ms);
+                let clamped = requested.min(usable_ms.max(min_ms)).clamp(min_ms, max_ms);
+                obj.insert("yield_time_ms".to_string(), json!(clamped));
+            }
+            _ => {}
+        }
+        args
+    }
+
+    fn cap_report_text(text: String) -> String {
+        let total_chars = text.chars().count();
+        if total_chars <= MCP_RUN_CODE_MAX_REPORT_CHARS {
+            return text;
+        }
+        let head_budget = MCP_RUN_CODE_MAX_REPORT_CHARS * 2 / 3;
+        let tail_budget = MCP_RUN_CODE_MAX_REPORT_CHARS.saturating_sub(head_budget + 240);
+        let head: String = text.chars().take(head_budget).collect();
+        let tail: String = text
+            .chars()
+            .skip(total_chars.saturating_sub(tail_budget))
+            .collect();
+        let omitted = total_chars.saturating_sub(head_budget + tail_budget);
+        format!(
+            "{head}\n\n…[run_code output truncated: omitted {omitted} chars to stay within cloud MCP budget; narrow your return value or write full results to a file]…\n\n{tail}"
         )
     }
 
@@ -1154,14 +1444,246 @@ impl QaqhBridge {
         failure
     }
 
+    async fn run_job_wait_payload(
+        &self,
+        args: &Value,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, String> {
+        let mut job_ids: Vec<String> = Vec::new();
+        if let Some(single) = args.get("job_id").and_then(Value::as_str).map(str::trim) {
+            if !single.is_empty() {
+                job_ids.push(single.to_string());
+            }
+        }
+        if let Some(arr) = args.get("job_ids").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !job_ids.iter().any(|x| x == s) {
+                        job_ids.push(s.to_string());
+                    }
+                }
+            }
+        }
+        let wait_all = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("all"));
+        let wait_ms = args
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(MCP_JOB_WAIT_DEFAULT_MS)
+            .clamp(250, MCP_JOB_WAIT_MAX_MS);
+        let until_regex = args.get("until_regex").and_then(Value::as_str);
+        let tail_lines = args
+            .get("tail_lines")
+            .and_then(Value::as_u64)
+            .unwrap_or(30)
+            .clamp(1, 200) as usize;
+
+        self.jobs
+            .wait_for_jobs(
+                &job_ids,
+                wait_all,
+                Duration::from_millis(wait_ms),
+                until_regex,
+                tail_lines,
+                cancel,
+            )
+            .await
+    }
+
+    fn run_job_ctl_payload(&self, session_id: &str, args: &Value) -> Result<Value, String> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        match action {
+            "list" => {
+                let include_finished = args
+                    .get("include_finished")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                // Show jobs for this session (or all if using default stateless session)
+                let owner_filter = (session_id != DEFAULT_MCP_SESSION_ID).then_some(session_id);
+                let snaps = self.jobs.list(owner_filter, include_finished);
+                let items: Vec<Value> = snaps.iter().map(|s| s.to_summary_json(8)).collect();
+                Ok(json!({
+                    "count": items.len(),
+                    "jobs": items
+                }))
+            }
+            "logs" => {
+                let job_id = args
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "job_ctl(logs) requires `job_id`.".to_string())?;
+                let tail_lines = args
+                    .get("tail_lines")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let from_line = args
+                    .get("from_line")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let max_lines = args
+                    .get("max_lines")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let grep = args.get("grep").and_then(Value::as_str);
+                self.jobs
+                    .read_logs(job_id, tail_lines, from_line, max_lines, grep)
+            }
+            "kill" => {
+                let job_id = args
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "job_ctl(kill) requires `job_id`.".to_string())?;
+                let id = ExecSessionId::new(job_id.to_string());
+                let owner = self
+                    .exec_manager
+                    .owner_session_id(&id)
+                    .unwrap_or_else(|| session_id.to_string());
+                let stop_res = self
+                    .exec_manager
+                    .stop(&owner, &id, ExecStopReason::UserStop);
+                let stop_label = match stop_res {
+                    qaqh_tools::process::exec_session::StopResult::StopRequested => {
+                        self.jobs.mark_killed(job_id, "killed_by_user");
+                        "stop_requested"
+                    }
+                    qaqh_tools::process::exec_session::StopResult::AlreadyFinished => {
+                        "already_finished"
+                    }
+                    qaqh_tools::process::exec_session::StopResult::NotFound => "not_found",
+                };
+                Ok(json!({
+                    "job_id": job_id,
+                    "result": stop_label
+                }))
+            }
+            other => Err(format!(
+                "Invalid job_ctl action '{other}'. Expected one of: list, logs, kill."
+            )),
+        }
+    }
+
+    async fn execute_job_wait(&self, args: &Value, brief: Option<String>) -> Value {
+        let started = Instant::now();
+        let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
+        let call_id = format!("mcp-call-{seq}");
+        let args_pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+        let (run_title, run_summary) =
+            Self::format_tool_action("job_wait", args, EventStatus::Running, brief.as_deref(), None);
+        let initial_exec = args
+            .get("job_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.bus.begin_tool_call(
+            &call_id,
+            "job_wait",
+            run_title,
+            run_summary,
+            format!("Tool: job_wait\nArgs:\n{args_pretty}"),
+            brief.clone(),
+            Some(args_pretty.clone()),
+            initial_exec,
+        );
+
+        let res = self.run_job_wait_payload(args, None).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let (ok, status, text) = match res {
+            Ok(payload) => (
+                true,
+                EventStatus::Ok,
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
+            ),
+            Err(err) => (false, EventStatus::Error, err),
+        };
+        let (done_title, done_summary) = Self::format_tool_action(
+            "job_wait",
+            args,
+            status,
+            brief.as_deref(),
+            Some(&text),
+        );
+        self.bus.finish_tool_call(
+            &call_id,
+            "job_wait",
+            done_title,
+            status,
+            done_summary,
+            format!("Tool: job_wait\nDuration: {elapsed_ms}ms\nArgs:\n{args_pretty}\n\nOutput:\n{text}"),
+            brief,
+            Some(elapsed_ms),
+            Some(args_pretty),
+            Some(text.clone()),
+            None,
+            None,
+        );
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": !ok
+        })
+    }
+
+    fn execute_job_ctl(&self, session_id: &str, args: &Value, brief: Option<String>) -> Value {
+        let started = Instant::now();
+        let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
+        let call_id = format!("mcp-call-{seq}");
+        let args_pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+        let res = self.run_job_ctl_payload(session_id, args);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let (ok, status, text) = match res {
+            Ok(payload) => (
+                true,
+                EventStatus::Ok,
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()),
+            ),
+            Err(err) => (false, EventStatus::Error, err),
+        };
+        let (done_title, done_summary) = Self::format_tool_action(
+            "job_ctl",
+            args,
+            status,
+            brief.as_deref(),
+            Some(&text),
+        );
+        self.bus.finish_tool_call(
+            &call_id,
+            "job_ctl",
+            done_title,
+            status,
+            done_summary,
+            format!("Tool: job_ctl\nDuration: {elapsed_ms}ms\nArgs:\n{args_pretty}\n\nOutput:\n{text}"),
+            brief,
+            Some(elapsed_ms),
+            Some(args_pretty),
+            Some(text.clone()),
+            None,
+            None,
+        );
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": !ok
+        })
+    }
+
     #[allow(clippy::result_large_err)]
+    #[allow(clippy::too_many_arguments)]
     async fn call_ptc_subcall(
         &self,
+        session_id: &str,
         subcall_id: &str,
         parent_call_id: &str,
         name: &str,
         mut args: Value,
-        collected_images: Arc<Mutex<Vec<ToolImage>>>,
+        deadline: Instant,
+        run_abort: Arc<AtomicBool>,
     ) -> Result<Value, ToolFailure> {
         if !self.is_ptc_subtool_exposed(name) {
             return Err(ToolFailure::new(
@@ -1184,6 +1706,54 @@ impl QaqhBridge {
                 "ok": true,
                 "text": text,
                 "workspace": payload
+            }));
+        }
+        if name == "job_wait" {
+            let clamped = Self::clamp_args_to_ptc_budget("job_wait", args, deadline);
+            self.bus
+                .update_call_live_line(parent_call_id, "等待后台任务 (job_wait)");
+            let payload = self
+                .run_job_wait_payload(&clamped, Some(&run_abort))
+                .await
+                .map_err(|reason| {
+                    ToolFailure::new(
+                        ErrorStage::ArgsDecode,
+                        ToolErrorCode::field_violation(),
+                        ErrorDetail::FieldViolation {
+                            field: "job_wait".to_string(),
+                            reason,
+                        },
+                    )
+                })?;
+            let text =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            return Ok(json!({
+                "ok": true,
+                "text": text,
+                "result": payload
+            }));
+        }
+        if name == "job_ctl" {
+            self.bus
+                .update_call_live_line(parent_call_id, "管理后台任务 (job_ctl)");
+            let payload = self
+                .run_job_ctl_payload(session_id, &args)
+                .map_err(|reason| {
+                    ToolFailure::new(
+                        ErrorStage::ArgsDecode,
+                        ToolErrorCode::field_violation(),
+                        ErrorDetail::FieldViolation {
+                            field: "job_ctl".to_string(),
+                            reason,
+                        },
+                    )
+                })?;
+            let text =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            return Ok(json!({
+                "ok": true,
+                "text": text,
+                "result": payload
             }));
         }
 
@@ -1219,6 +1789,7 @@ impl QaqhBridge {
         }
 
         let args = self.normalize_tool_args(name, args);
+        let args = Self::clamp_args_to_ptc_budget(name, args, deadline);
         let fallback_path = args
             .get("path")
             .or_else(|| args.get("file_path"))
@@ -1230,7 +1801,7 @@ impl QaqhBridge {
 
         let workspace_root = self.workspace.get();
         let invocation = ToolInvocation {
-            session_id: "local-work-mcp-session".to_string(),
+            session_id: session_id.to_string(),
             call_id: subcall_id.to_string(),
             tool_name: name.to_string(),
             args,
@@ -1256,9 +1827,27 @@ impl QaqhBridge {
                 ErrorDetail::PolicyDenied { reason },
             )),
             Admission::Authorized(authorized) => {
+                // For `write_stdin` polling we can safely cancel on run_abort without killing the
+                // background process; for `exec_command` we rely on budget-clamped `yield_time_ms`
+                // so a background job isn't killed if `run_code` hits its soft deadline.
+                let cancellation = CancellationToken::new();
+                if name != "exec_command" {
+                    let cancel_tok = cancellation.clone();
+                    let abort_flag = Arc::clone(&run_abort);
+                    tokio::spawn(async move {
+                        while !cancel_tok.is_cancelled() {
+                            if abort_flag.load(Ordering::Acquire) {
+                                cancel_tok.cancel();
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    });
+                }
+
                 let context = ToolCallContext {
                     call_id: subcall_id.to_string(),
-                    session_id: "local-work-mcp-session".to_string(),
+                    session_id: session_id.to_string(),
                     workspace_root: workspace_root.clone(),
                     permission_level: PermissionLevel::SkipPermissions,
                     sandbox: SandboxMode::Main,
@@ -1270,14 +1859,16 @@ impl QaqhBridge {
                     exec_default_shell: Some(self.default_shell.clone()),
                     exec_max_output_chars: Some(32_000),
                     timeout: Duration::from_millis(self.exec_timeout_ms),
-                    cancellation: CancellationToken::new(),
+                    cancellation: cancellation.clone(),
                     exec_progress: None,
                     exec_host: Some(Arc::clone(&self.exec_host)),
                     official_web: None,
                     source: ToolCallSource::Model,
                 };
-                let Some(res) = dispatch_authorized_v2(authorized, context, &self.manager).await
-                else {
+                let dispatched = dispatch_authorized_v2(authorized, context, &self.manager).await;
+                // Stop watcher task cleanly once subcall finishes
+                cancellation.cancel();
+                let Some(res) = dispatched else {
                     return Err(ToolFailure::new(
                         ErrorStage::Registry,
                         ToolErrorCode::field_violation(),
@@ -1289,6 +1880,9 @@ impl QaqhBridge {
                 };
 
                 if !res.success {
+                    if let Some(failure_v2) = res.failure_v2 {
+                        return Err(failure_v2);
+                    }
                     if let Some(v3) = res.failure {
                         return Err(Self::v3_failure_to_tool_failure(v3, fallback_path));
                     }
@@ -1301,21 +1895,10 @@ impl QaqhBridge {
                     ));
                 }
 
-                let has_images = !res.result.images.is_empty();
-                if has_images {
-                    collected_images
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(res.result.images);
-                }
-
                 let mut out = json!({
                     "ok": true,
                     "text": res.content,
                 });
-                if has_images {
-                    out["image_attached"] = json!(true);
-                }
                 if let Some(ToolCallOutcome::Yielded { exec_session_id }) = res.outcome {
                     out["yielded"] = json!(true);
                     out["exec_session_id"] = json!(exec_session_id.as_str());
@@ -1325,7 +1908,12 @@ impl QaqhBridge {
         }
     }
 
-    async fn execute_run_code(&self, args: Value, brief: Option<String>) -> Value {
+    async fn execute_run_code(
+        &self,
+        session_id: &str,
+        args: Value,
+        brief: Option<String>,
+    ) -> Value {
         let Some(code) = args.get("code").and_then(Value::as_str).map(str::to_string) else {
             return json!({
                 "content": [{ "type": "text", "text": "run_code: missing required string argument `code`." }],
@@ -1369,9 +1957,12 @@ impl QaqhBridge {
             None,
         );
 
-        let collected_images: Arc<Mutex<Vec<ToolImage>>> = Arc::new(Mutex::new(Vec::new()));
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(timeout_ms);
+        let run_abort = Arc::new(AtomicBool::new(false));
         let host = Arc::new(McpPtcHost {
             bridge: self.clone(),
+            session_id: session_id.to_string(),
             parent_call_id: call_id.clone(),
             tokio_handle: tokio::runtime::Handle::current(),
             tool_names: self
@@ -1379,12 +1970,12 @@ impl QaqhBridge {
                 .into_iter()
                 .map(|d| d.name)
                 .collect(),
-            collected_images: Arc::clone(&collected_images),
+            deadline,
+            run_abort: Arc::clone(&run_abort),
         });
 
-        let started = Instant::now();
-        let report_res = self
-            .ptc
+        let ptc = self.ptc_engine_for(session_id);
+        let report_res = ptc
             .run(
                 code.clone(),
                 host,
@@ -1392,28 +1983,17 @@ impl QaqhBridge {
                     timeout: Duration::from_millis(timeout_ms),
                     reset_state,
                     parent_call_id: call_id.clone(),
+                    pause_depth: None,
+                    cancel: None,
+                    max_subcalls: Some(128),
+                    run_abort: Some(run_abort),
                 },
             )
             .await;
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        let images = std::mem::take(&mut *collected_images.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut image_blocks: Vec<Value> = Vec::with_capacity(images.len());
-        let mut preview_image: Option<PreviewImage> = None;
-        for img in &images {
-            let (data, mime_type, _dims, preview) = Self::adapt_mcp_image(img);
-            if preview_image.is_none() {
-                preview_image = preview;
-            }
-            image_blocks.push(json!({
-                "type": "image",
-                "data": data,
-                "mimeType": mime_type,
-                "annotations": { "audience": ["assistant", "user"] }
-            }));
-        }
 
-        let (success, status, text_out) = match report_res {
+        let (success, status, raw_text_out) = match report_res {
             Err(failure) => {
                 let model = qaqh_tool_core::v2::project_model_failure(&failure);
                 (false, EventStatus::Error, model.model_text())
@@ -1445,14 +2025,47 @@ impl QaqhBridge {
                             RunFailureKind::ToolErrorUnhandled => "tool_error_unhandled",
                             RunFailureKind::JsException => "js_exception",
                             RunFailureKind::Timeout => "timeout",
+                            RunFailureKind::Cancelled => "cancelled",
                             RunFailureKind::OutOfMemory => "out_of_memory",
+                            RunFailureKind::SubcallLimitExceeded => "subcall_limit_exceeded",
                         };
                         lines.push(format!("[run_code failed: {kind_str}] {message}"));
                         if let Some(te) = tool_error {
                             lines.push(format!(
-                                "tool_error: tool={:?} stage={:?} code={:?} retryable={:?} hint={:?}",
-                                te.tool, te.stage, te.code, te.retryable, te.hint
+                                "tool_error: tool={:?} stage={:?} code={:?} retryable={:?} detail={:?} hint={:?}",
+                                te.tool, te.stage, te.code, te.retryable, te.detail, te.hint
                             ));
+                        }
+                        if matches!(
+                            kind,
+                            RunFailureKind::JsException | RunFailureKind::ToolErrorUnhandled
+                        ) && !*state_reset
+                        {
+                            lines.push(
+                                "[state_preserved: true — prior state keys remain; pass reset: true if untrusted]"
+                                    .to_string(),
+                            );
+                            if !report.state_dirty_keys.is_empty() {
+                                lines.push(format!(
+                                    "state_dirty_keys: {}",
+                                    report.state_dirty_keys.join(", ")
+                                ));
+                            }
+                            if let Some(summary) = report.state_summary.as_deref() {
+                                lines.push(format!("state: {summary}"));
+                            }
+                        }
+                        if matches!(kind, RunFailureKind::Timeout) {
+                            let owner_filter =
+                                (session_id != DEFAULT_MCP_SESSION_ID).then_some(session_id);
+                            let running = self.jobs.running_ids(owner_filter);
+                            if !running.is_empty() {
+                                lines.push(format!(
+                                    "[active_background_jobs: {} — call job_wait({{ job_ids: {:?} }}) to resume without restarting]",
+                                    running.join(", "),
+                                    running
+                                ));
+                            }
                         }
                         if *state_reset {
                             lines.push("[state_reset: true — previous state cleared]".to_string());
@@ -1463,6 +2076,9 @@ impl QaqhBridge {
 
                 if !report.console.is_empty() {
                     lines.push(format!("\n--- console ---\n{}", report.console.join("\n")));
+                }
+                if report.console_truncated {
+                    lines.push("[console_truncated: true]".to_string());
                 }
                 if !report.subcalls.is_empty() {
                     let sub_lines: Vec<String> = report
@@ -1487,12 +2103,10 @@ impl QaqhBridge {
                         sub_lines.join("\n")
                     ));
                 }
-                if !image_blocks.is_empty() {
-                    lines.push(format!("\n[attached {} image(s)]", image_blocks.len()));
-                }
                 (ok, st, lines.join("\n"))
             }
         };
+        let text_out = Self::cap_report_text(raw_text_out);
 
         let (done_title, done_summary) = Self::format_tool_action(
             "run_code",
@@ -1513,13 +2127,11 @@ impl QaqhBridge {
             Some(format!("// code:\n{code}")),
             Some(text_out.clone()),
             None,
-            preview_image,
+            None,
         );
 
-        let mut content = vec![json!({ "type": "text", "text": text_out })];
-        content.extend(image_blocks);
         json!({
-            "content": content,
+            "content": [{ "type": "text", "text": text_out }],
             "isError": !success
         })
     }
@@ -1529,7 +2141,7 @@ impl QaqhBridge {
         if self.is_tool_exposed("get_workspace") {
             tools.push(json!({
                 "name": "get_workspace",
-                "description": Self::get_workspace_description(),
+                "description": self.get_workspace_description(),
                 "inputSchema": Self::get_workspace_schema(),
                 "annotations": self.tool_annotations_for("get_workspace")
             }));
@@ -1537,9 +2149,25 @@ impl QaqhBridge {
         if self.is_tool_exposed("run_code") {
             tools.push(json!({
                 "name": "run_code",
-                "description": Self::run_code_description(),
+                "description": self.run_code_description(),
                 "inputSchema": Self::run_code_schema(),
                 "annotations": self.tool_annotations_for("run_code")
+            }));
+        }
+        if self.is_tool_exposed("job_wait") {
+            tools.push(json!({
+                "name": "job_wait",
+                "description": Self::job_wait_description(),
+                "inputSchema": Self::job_wait_schema(),
+                "annotations": self.tool_annotations_for("job_wait")
+            }));
+        }
+        if self.is_tool_exposed("job_ctl") {
+            tools.push(json!({
+                "name": "job_ctl",
+                "description": Self::job_ctl_description(),
+                "inputSchema": Self::job_ctl_schema(),
+                "annotations": self.tool_annotations_for("job_ctl")
             }));
         }
         tools.extend(
@@ -1570,7 +2198,7 @@ impl QaqhBridge {
             let schema = Self::get_workspace_schema();
             tools.push(ToolDescriptor {
                 name: "get_workspace".to_string(),
-                description: Self::get_workspace_description().to_string(),
+                description: self.get_workspace_description(),
                 category: "Workspace".to_string(),
                 schema_pretty: serde_json::to_string_pretty(&schema)
                     .unwrap_or_else(|_| schema.to_string()),
@@ -1580,8 +2208,28 @@ impl QaqhBridge {
             let schema = Self::run_code_schema();
             tools.push(ToolDescriptor {
                 name: "run_code".to_string(),
-                description: Self::run_code_description().to_string(),
+                description: self.run_code_description(),
                 category: "CodeMode".to_string(),
+                schema_pretty: serde_json::to_string_pretty(&schema)
+                    .unwrap_or_else(|_| schema.to_string()),
+            });
+        }
+        if self.is_tool_exposed("job_wait") {
+            let schema = Self::job_wait_schema();
+            tools.push(ToolDescriptor {
+                name: "job_wait".to_string(),
+                description: Self::job_wait_description().to_string(),
+                category: "Exec".to_string(),
+                schema_pretty: serde_json::to_string_pretty(&schema)
+                    .unwrap_or_else(|_| schema.to_string()),
+            });
+        }
+        if self.is_tool_exposed("job_ctl") {
+            let schema = Self::job_ctl_schema();
+            tools.push(ToolDescriptor {
+                name: "job_ctl".to_string(),
+                description: Self::job_ctl_description().to_string(),
+                category: "Exec".to_string(),
                 schema_pretty: serde_json::to_string_pretty(&schema)
                     .unwrap_or_else(|_| schema.to_string()),
             });
@@ -1612,7 +2260,23 @@ impl QaqhBridge {
         tools
     }
 
+    #[allow(dead_code)]
     pub async fn call_mcp_tool(&self, name: &str, args: Value) -> Result<Value, (i32, String)> {
+        self.call_mcp_tool_in_session(DEFAULT_MCP_SESSION_ID, name, args)
+            .await
+    }
+
+    pub async fn call_mcp_tool_in_session(
+        &self,
+        session_id: &str,
+        name: &str,
+        args: Value,
+    ) -> Result<Value, (i32, String)> {
+        let session_id = if session_id.trim().is_empty() {
+            DEFAULT_MCP_SESSION_ID
+        } else {
+            session_id
+        };
         if !self.is_tool_exposed(name) {
             self.bus.push(
                 "qaqh-tools",
@@ -1629,7 +2293,13 @@ impl QaqhBridge {
             return Ok(self.execute_get_workspace(&args, brief));
         }
         if name == "run_code" {
-            return Ok(self.execute_run_code(args, brief).await);
+            return Ok(self.execute_run_code(session_id, args, brief).await);
+        }
+        if name == "job_wait" {
+            return Ok(self.execute_job_wait(&args, brief).await);
+        }
+        if name == "job_ctl" {
+            return Ok(self.execute_job_ctl(session_id, &args, brief));
         }
 
         let category = match self.registry.snapshot().get(name) {
@@ -1665,7 +2335,7 @@ impl QaqhBridge {
         let args_pretty = serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string());
 
         let invocation = ToolInvocation {
-            session_id: "local-work-mcp-session".to_string(),
+            session_id: session_id.to_string(),
             call_id: call_id.clone(),
             tool_name: name.to_string(),
             args,
@@ -1766,7 +2436,7 @@ impl QaqhBridge {
 
                 let mut context = ToolCallContext {
                     call_id: call_id.clone(),
-                    session_id: "local-work-mcp-session".to_string(),
+                    session_id: session_id.to_string(),
                     workspace_root: workspace_root.clone(),
                     permission_level: PermissionLevel::SkipPermissions,
                     sandbox: SandboxMode::Main,
@@ -1795,33 +2465,7 @@ impl QaqhBridge {
                             EventStatus::Error
                         };
 
-                        let mut image_blocks: Vec<Value> = Vec::with_capacity(res.result.images.len());
-                        let mut image_notes: Vec<String> = Vec::with_capacity(res.result.images.len());
-                        let mut preview_image: Option<PreviewImage> = None;
-                        for img in &res.result.images {
-                            let (data, mime_type, dims, preview) = Self::adapt_mcp_image(img);
-                            if preview_image.is_none() {
-                                preview_image = preview;
-                            }
-                            let dim_label = dims
-                                .map(|(w, h)| format!("{w}x{h}, "))
-                                .unwrap_or_default();
-                            image_notes.push(format!("{dim_label}{mime_type}, {} b64 chars", data.len()));
-                            image_blocks.push(json!({
-                                "type": "image",
-                                "data": data,
-                                "mimeType": mime_type,
-                                "annotations": {
-                                    "audience": ["assistant", "user"]
-                                }
-                            }));
-                        }
-
-                        let text_content = if image_notes.is_empty() {
-                            res.content.clone()
-                        } else {
-                            format!("{} ({})", res.content, image_notes.join("; "))
-                        };
+                        let text_content = res.content.clone();
 
                         let delta_pretty = res.code_delta.as_ref().map(|d| format!("{d:?}"));
                         let delta_info = delta_pretty
@@ -1849,14 +2493,11 @@ impl QaqhBridge {
                             Some(args_pretty),
                             Some(text_content.clone()),
                             delta_pretty,
-                            preview_image,
+                            None,
                         );
 
-                        let mut content = vec![json!({ "type": "text", "text": text_content })];
-                        content.extend(image_blocks);
-
                         Ok(json!({
-                            "content": content,
+                            "content": [{ "type": "text", "text": text_content }],
                             "isError": !res.success
                         }))
                     }
@@ -1892,10 +2533,12 @@ impl QaqhBridge {
 
 struct McpPtcHost {
     bridge: QaqhBridge,
+    session_id: String,
     parent_call_id: String,
     tokio_handle: tokio::runtime::Handle,
     tool_names: Vec<String>,
-    collected_images: Arc<Mutex<Vec<ToolImage>>>,
+    deadline: Instant,
+    run_abort: Arc<AtomicBool>,
 }
 
 impl ToolHost for McpPtcHost {
@@ -1910,17 +2553,36 @@ impl ToolHost for McpPtcHost {
         args: Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, ToolFailure>> + Send>> {
         let bridge = self.bridge.clone();
+        let session_id = self.session_id.clone();
         let parent_call_id = self.parent_call_id.clone();
         let subcall_id = call_id.to_string();
         let tool = tool.to_string();
         let handle = self.tokio_handle.clone();
-        let images = Arc::clone(&self.collected_images);
+        let deadline = self.deadline;
+        let run_abort = Arc::clone(&self.run_abort);
 
         Box::pin(async move {
+            if run_abort.load(Ordering::Acquire) {
+                return Err(ToolFailure::new(
+                    ErrorStage::Cancelled,
+                    ToolErrorCode::cancelled(),
+                    ErrorDetail::SandboxBlocked {
+                        reason: "run_code timed out or cancelled before subcall dispatch".to_string(),
+                    },
+                ));
+            }
             let joined = handle
                 .spawn(async move {
                     bridge
-                        .call_ptc_subcall(&subcall_id, &parent_call_id, &tool, args, images)
+                        .call_ptc_subcall(
+                            &session_id,
+                            &subcall_id,
+                            &parent_call_id,
+                            &tool,
+                            args,
+                            deadline,
+                            run_abort,
+                        )
                         .await
                 })
                 .await;
@@ -1991,13 +2653,16 @@ mod tests {
                 "get_workspace",
                 "glob",
                 "grep",
+                "job_ctl",
+                "job_wait",
                 "read",
-                "read_image",
                 "run_code",
                 "write",
                 "write_stdin",
             ]
         );
+        assert!(!bridge.is_tool_exposed("read_image"));
+        assert!(!bridge.is_ptc_subtool_exposed("read_image"));
         assert!(!bridge.is_tool_exposed("visualize"));
         assert!(!bridge.is_tool_exposed("confirm_apply"));
         assert!(!bridge.is_tool_exposed("todo_write"));
@@ -2022,7 +2687,6 @@ mod tests {
                 "glob",
                 "grep",
                 "read",
-                "read_image",
                 "run_code",
                 "write",
             ]
@@ -2043,7 +2707,7 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["get_workspace", "run_code"]);
         assert!(bridge.is_ptc_subtool_exposed("read"));
-        assert!(bridge.is_ptc_subtool_exposed("read_image"));
+        assert!(!bridge.is_ptc_subtool_exposed("read_image"));
         assert!(bridge.mcp_instructions().contains("declare const tools"));
     }
 
@@ -2072,8 +2736,8 @@ mod tests {
         }
         bridge.refresh_bus_summary();
 
-        assert_eq!(bridge.list_mcp_tools().len(), 11);
-        assert_eq!(bus.snapshot().0.tool_count, 11);
+        assert_eq!(bridge.list_mcp_tools().len(), 12);
+        assert_eq!(bus.snapshot().0.tool_count, 12);
 
         // Switch dynamically to CodeMode::Only
         cm.set(CodeMode::Only).unwrap();
@@ -2096,7 +2760,7 @@ mod tests {
         // Switch dynamically to CodeMode::Off
         cm.set(CodeMode::Off).unwrap();
         bus.trigger_summary_refresh();
-        assert_eq!(bridge.list_mcp_tools().len(), 10);
+        assert_eq!(bridge.list_mcp_tools().len(), 11);
         assert!(!bridge.mcp_instructions().contains("declare const tools"));
         assert_eq!(
             bridge
@@ -2110,7 +2774,7 @@ mod tests {
         // Switch back to Hybrid
         cm.set(CodeMode::Hybrid).unwrap();
         bus.trigger_summary_refresh();
-        assert_eq!(bridge.list_mcp_tools().len(), 11);
+        assert_eq!(bridge.list_mcp_tools().len(), 12);
         let read_ok = bridge
             .call_mcp_tool("read", json!({ "path": "sample.txt" }))
             .await
@@ -2179,10 +2843,7 @@ mod tests {
         let bridge = test_bridge(true);
         let tools = bridge.list_mcp_tools();
 
-        let read_img = tools.iter().find(|t| t["name"] == "read_image").unwrap();
-        assert!(read_img["inputSchema"]["properties"].get("image_index").is_none());
-        assert_eq!(read_img["inputSchema"]["required"], json!(["path"]));
-        assert_eq!(read_img["annotations"]["readOnlyHint"], json!(true));
+        assert!(tools.iter().all(|t| t["name"] != "read_image"));
 
         let write_def = tools.iter().find(|t| t["name"] == "write").unwrap();
         assert!(write_def["inputSchema"]["properties"].get("dry_run").is_none());
@@ -2212,50 +2873,6 @@ mod tests {
             .await
             .expect("returns tool error");
         assert_eq!(dry_res["isError"], json!(true));
-    }
-
-    #[tokio::test]
-    async fn read_image_returns_mcp_image_content_and_caps_dimension() {
-        let root = std::env::temp_dir().join(format!(
-            "local-work-read-image-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-
-        let img_path = root.join("wide.png");
-        let buf = image::RgbImage::from_fn(2200, 120, |x, _| image::Rgb([(x % 256) as u8, 80, 160]));
-        image::DynamicImage::ImageRgb8(buf)
-            .save_with_format(&img_path, image::ImageFormat::Png)
-            .unwrap();
-
-        let mut cfg = (*test_config(false)).clone();
-        cfg.workspace_root = root.clone();
-        let ws = WorkspaceState::new(root.clone(), None);
-        let bridge = QaqhBridge::new(Arc::new(cfg), ws, MonitorBus::new());
-
-        let res = bridge
-            .call_mcp_tool("read_image", json!({ "path": "wide.png" }))
-            .await
-            .expect("read_image result");
-        assert_eq!(res["isError"], json!(false));
-
-        let content = res["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2);
-        assert_eq!(content[0]["type"], json!("text"));
-        assert_eq!(content[1]["type"], json!("image"));
-        assert_eq!(
-            content[1]["annotations"]["audience"],
-            json!(["assistant", "user"])
-        );
-
-        let b64 = content[1]["data"].as_str().unwrap();
-        assert!(!b64.starts_with("data:"));
-        let raw = STANDARD.decode(b64).unwrap();
-        let decoded = image::load_from_memory(&raw).unwrap();
-        assert!(decoded.width().max(decoded.height()) <= MCP_IMAGE_MAX_DIMENSION);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2296,7 +2913,8 @@ mod tests {
         };
         gate.apply(&mut second);
         assert!(second.output_truncated);
-        assert!(second.output.starts_with("[exec 模型面泄洪]"));
+        assert!(second.output.starts_with("[exec output spooled to disk]"));
+        assert!(second.output.contains("job_ctl"));
 
         let mut third = ExecSessionResult {
             outcome: ToolCallOutcome::Completed,
@@ -2312,7 +2930,7 @@ mod tests {
         };
         gate.apply(&mut third);
         assert!(third.output_truncated);
-        assert!(third.output.starts_with("[exec 模型面抑制]"));
+        assert!(third.output.starts_with("[exec output spooled to disk]"));
         assert!(gate.sessions.lock().unwrap().is_empty());
     }
 
@@ -2387,7 +3005,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_code_executes_ptc_tools_handles_errors_and_forwards_images() {
+    async fn run_code_executes_ptc_tools_and_handles_errors() {
         let root = std::env::temp_dir().join(format!(
             "local-work-ptc-e2e-{}",
             std::process::id()
@@ -2395,12 +3013,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("note.txt"), "alpha\nbeta\n").unwrap();
-
-        let img_path = root.join("dot.png");
-        let buf = image::RgbImage::from_fn(32, 32, |_, _| image::Rgb([10, 120, 220]));
-        image::DynamicImage::ImageRgb8(buf)
-            .save_with_format(&img_path, image::ImageFormat::Png)
-            .unwrap();
 
         let mut cfg = (*test_config(false)).clone();
         cfg.workspace_root = root.clone();
@@ -2410,9 +3022,8 @@ mod tests {
         let bridge = QaqhBridge::new(Arc::new(cfg), ws, Arc::clone(&bus));
 
         let code = r#"
-            const [r1, img, bad] = await Promise.allSettled([
+            const [r1, bad] = await Promise.allSettled([
                 tools.read({ path: "note.txt" }),
-                tools.read_image({ path: "dot.png" }),
                 tools.read({ path: "missing.txt" }),
             ]);
             await tools.edit({ file_path: "note.txt", old_string: "beta", new_string: "gamma" });
@@ -2420,7 +3031,7 @@ mod tests {
             return {
                 before: r1.status === "fulfilled" ? r1.value.text : null,
                 after: r2.text,
-                imgAttached: img.status === "fulfilled" ? img.value.image_attached : false,
+                hasReadImage: typeof (tools as any).read_image !== "undefined",
                 missingErr: bad.status === "rejected" ? { name: bad.reason.name, code: bad.reason.code } : null,
             };
         "#;
@@ -2428,28 +3039,151 @@ mod tests {
         let res = bridge
             .call_mcp_tool(
                 "run_code",
-                json!({ "code": code, "brief": "批量读取、编辑并加载图片" }),
+                json!({ "code": code, "brief": "批量读取并编辑文本" }),
             )
             .await
             .expect("run_code result");
         assert_eq!(res["isError"], json!(false));
 
         let content = res["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2, "text + attached image block");
+        assert_eq!(content.len(), 1);
         assert_eq!(content[0]["type"], json!("text"));
         let text = content[0]["text"].as_str().unwrap();
         assert!(text.contains("gamma"));
         assert!(text.contains("ToolCallError"));
-        assert!(text.contains("subcalls (5)"));
-        assert_eq!(content[1]["type"], json!("image"));
-        assert_eq!(content[1]["mimeType"], json!("image/png"));
+        assert!(text.contains("\"hasReadImage\": false"));
+        assert!(text.contains("subcalls (4)"));
 
         let (_, events, total, _, _) = bus.snapshot();
         assert_eq!(total, 1);
         assert_eq!(events[0].title, "已执行代码 PTC");
-        assert_eq!(events[0].brief.as_deref(), Some("批量读取、编辑并加载图片"));
-        assert!(events[0].preview_image.is_some());
+        assert_eq!(events[0].brief.as_deref(), Some("批量读取并编辑文本"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_code_preserves_state_on_tool_error_and_isolates_sessions() {
+        let bridge = test_bridge(false);
+
+        // Inline SDK summary is present inside run_code.description even if client drops instructions
+        let tools = bridge.list_mcp_tools();
+        let rc_desc = tools
+            .iter()
+            .find(|t| t["name"] == "run_code")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(rc_desc.contains("tools.read("));
+        assert!(rc_desc.contains("tools.edit("));
+
+        // Session A sets state.val = 100
+        let r1 = bridge
+            .call_mcp_tool_in_session("sess-a", "run_code", json!({ "code": "state.val = 100; return state.val;" }))
+            .await
+            .unwrap();
+        assert_eq!(r1["isError"], json!(false));
+
+        // Session B must NOT see Session A's state
+        let rb = bridge
+            .call_mcp_tool_in_session("sess-b", "run_code", json!({ "code": "return { seen: state.val ?? null };" }))
+            .await
+            .unwrap();
+        assert_eq!(rb["isError"], json!(false));
+        assert!(rb["content"][0]["text"].as_str().unwrap().contains("\"seen\": null"));
+
+        // Unhandled ToolCallError in Session A must preserve state (upstream bb1e0bc4)
+        let r_err = bridge
+            .call_mcp_tool_in_session(
+                "sess-a",
+                "run_code",
+                json!({ "code": "await tools.read({ path: 'definitely-missing-file.txt' });" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_err["isError"], json!(true));
+        let err_text = r_err["content"][0]["text"].as_str().unwrap();
+        assert!(err_text.contains("state_preserved: true"), "got: {err_text}");
+
+        let r_after = bridge
+            .call_mcp_tool_in_session("sess-a", "run_code", json!({ "code": "return state.val;" }))
+            .await
+            .unwrap();
+        assert_eq!(r_after["isError"], json!(false));
+        assert!(r_after["content"][0]["text"].as_str().unwrap().contains("100"));
+    }
+
+    #[tokio::test]
+    async fn detached_exec_command_job_wait_and_lossless_job_ctl_logs() {
+        let mut cfg = (*test_config(true)).clone();
+        cfg.exec_timeout_ms = 60_000;
+        if cfg!(windows) {
+            cfg.default_shell = "powershell".to_string();
+        }
+        let ws = WorkspaceState::new(cfg.workspace_root.clone(), None);
+        let bridge = QaqhBridge::new(Arc::new(cfg), ws, MonitorBus::new());
+
+        let cmd = if cfg!(windows) {
+            "Write-Output 'JOB_START'; Start-Sleep -Milliseconds 600; Write-Output 'JOB_DONE_MARKER'"
+        } else {
+            "echo JOB_START; sleep 0.6; echo JOB_DONE_MARKER"
+        };
+
+        // Start with minimal yield_time_ms so it yields into a background job
+        let started = bridge
+            .call_mcp_tool_in_session(
+                "sess-job",
+                "exec_command",
+                json!({ "cmd": cmd, "yield_time_ms": 250 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started["isError"], json!(false));
+
+        // Discover the job via job_ctl(list)
+        let listed = bridge
+            .call_mcp_tool_in_session("sess-job", "job_ctl", json!({ "action": "list" }))
+            .await
+            .unwrap();
+        assert_eq!(listed["isError"], json!(false));
+        let list_json: Value =
+            serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        let job_id = list_json["jobs"][0]["job_id"]
+            .as_str()
+            .expect("job registered in JobRegistry")
+            .to_string();
+
+        // Wait for completion using job_wait
+        let waited = bridge
+            .call_mcp_tool_in_session(
+                "sess-job",
+                "job_wait",
+                json!({ "job_id": job_id, "wait_ms": 10_000 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waited["isError"], json!(false));
+        let waited_json: Value =
+            serde_json::from_str(waited["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(waited_json["status"], json!("completed"));
+        assert_eq!(waited_json["jobs"][0]["exit_code"], json!(0));
+
+        // Query full lossless disk logs with grep
+        let logs = bridge
+            .call_mcp_tool_in_session(
+                "sess-job",
+                "job_ctl",
+                json!({ "action": "logs", "job_id": job_id, "grep": "JOB_DONE_MARKER" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logs["isError"], json!(false));
+        let logs_json: Value =
+            serde_json::from_str(logs["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(logs_json["matched_lines"].as_u64().unwrap() >= 1);
+        assert!(logs_json["content"]
+            .as_str()
+            .unwrap()
+            .contains("JOB_DONE_MARKER"));
     }
 }

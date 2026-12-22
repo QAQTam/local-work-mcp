@@ -8,7 +8,7 @@
 - **原生 Rustls HTTPS 支持**：无需额外反向代理即可加载 PEM 证书与私钥，未指定绑定地址时自动同时监听 IPv4 与 IPv6。
 - **代码编排模式（Code Mode / PTC）**：基于 `oxc`（TypeScript 类型剥除）与 `rquickjs`（异步 QuickJS 沙箱）实现单次调用编排多工具执行，支持 `Promise.all` 并发、跨轮持久化 `state` 与结构化 `ToolCallError` 异常处理，大幅减少 MCP 往返次数。
 - **桌面监控与热切换界面**：内置基于 `cpui` 的轻量桌面监控窗口，实时查看客户端请求与工具调用日志、一键复制连接信息，并支持在运行中热切换本地工作区目录与代码编排模式；同时也支持 `--headless` 无界面模式运行。
-- **按需裁剪的工具集**：基于 `QAQHarness` 工具引擎，默认暴露精简实用的 11 项核心工具，可通过参数切换纯代码编排模式、关闭命令执行或开放全部工具。
+- **按需裁剪的工具集**：基于 `QAQHarness` 工具引擎，默认暴露精简实用的 12 项核心工具（含面向 60s 云端超时限制的异步长程任务工具 `job_wait` / `job_ctl`），可通过参数切换纯代码编排模式、关闭命令执行或开放全部工具。
 
 ## 默认暴露工具
 
@@ -17,14 +17,15 @@
 | `get_workspace` | 获取当前工作区根目录、操作系统平台、默认 Shell（`bash`）及顶层目录列表 |
 | `run_code` | 代码编排沙箱执行器，单次调用即可组合多个 `tools.*`、并发读写与处理异常 |
 | `read` | 按行号读取本地文本文件内容 |
-| `read_image` | 读取本地图片（`.png` / `.jpg` / `.jpeg` / `.webp` / `.gif`），自动缩放压缩后以 MCP 图片内容返回 |
 | `edit` | 精确字符串替换编辑文件内容 |
 | `write` | 创建或覆盖写入本地文件 |
 | `apply_patch` | 应用结构化补丁对多个文件进行原子修改 |
 | `glob` | 按通配符模式匹配工作区内的文件 |
 | `grep` | 使用正则表达式检索工作区内的文件内容 |
-| `exec_command` | 在工作区内执行命令行指令（默认 Shell 为 `bash`） |
+| `exec_command` | 在工作区内执行命令行指令（默认 Shell 为 `bash`，超长任务自动转后台并落盘日志） |
 | `write_stdin` | 向运行中的交互式命令会话发送输入或轮询输出 |
+| `job_wait` | 等待一个或多个后台长程任务完成或命中正则（单次封顶 40s，永不误杀进程） |
+| `job_ctl` | 管理后台任务：`list` 找回任务列表、`logs` 按尾行/行号/正则检索全量无损日志、`kill` 终止任务 |
 
 ### 代码编排模式（Code Mode）说明
 
@@ -99,7 +100,7 @@ cargo build --release
   "clientSecret": "your-generated-client-secret",
   "approvalPassword": "your-approval-password",
   "enableBash": true,
-  "execTimeoutMs": 30000,
+  "execTimeoutMs": 600000,
   "publicOrigin": "https://example.com:11871",
   "tlsCertPath": "certs/fullchain.pem",
   "tlsKeyPath": "certs/privkey.pem",
@@ -162,8 +163,8 @@ cloudflared tunnel --url http://127.0.0.1:3000
 │   ├── config.rs        # 命令行参数、配置文件加载与运行期热状态
 │   ├── oauth.rs         # OAuth 2.1 (PKCE) 元数据、授权页与令牌管理
 │   ├── mcp.rs           # MCP Streamable HTTP 协议处理
-│   ├── qaqh_bridge.rs   # QAQHarness 工具引擎桥接与图片读取
-│   ├── ptc/             # Code Mode (oxc + rquickjs) 沙箱与工具桥接
+│   ├── jobs.rs          # 60s 安全后台任务注册表、全量日志落盘与 job_wait/job_ctl
+│   ├── qaqh_bridge.rs   # QAQHarness 工具引擎与上游 PTC 桥接
 │   ├── events.rs        # 实时事件总线与状态汇总
 │   ├── gui.rs           # 基于 cpui 的桌面实时监控界面
 │   └── *.js             # 保留的 Node.js 基线版本实现

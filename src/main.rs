@@ -1,9 +1,9 @@
 mod config;
 mod events;
 mod gui;
+mod jobs;
 mod mcp;
 mod oauth;
-mod ptc;
 mod qaqh_bridge;
 
 use axum::{
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use config::{load_config, CliArgs, CodeModeState, WorkspaceState};
 use events::{EventStatus, MonitorBus, ServerSummary};
-use mcp::{mcp_other, mcp_post, McpAppState};
+use mcp::{mcp_delete, mcp_other, mcp_post, McpAppState, McpSessionStore};
 use oauth::{
     authorization_server_metadata, authorize_get, authorize_post, protected_resource_metadata,
     token_post, OAuthState,
@@ -159,6 +159,7 @@ async fn run_server(
         oauth: oauth.clone(),
         bridge,
         bus: Arc::clone(&bus),
+        sessions: McpSessionStore::default(),
     };
 
     let health_workspace = workspace.clone();
@@ -187,7 +188,7 @@ async fn run_server(
         .with_state(oauth);
 
     let mcp_routes = Router::new()
-        .route("/mcp", post(mcp_post).get(mcp_other).delete(mcp_other))
+        .route("/mcp", post(mcp_post).get(mcp_other).delete(mcp_delete))
         .with_state(mcp_state);
 
     let app = oauth_routes

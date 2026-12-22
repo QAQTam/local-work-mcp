@@ -107,7 +107,7 @@ fn default_true() -> bool {
     true
 }
 fn default_timeout() -> u64 {
-    30_000
+    600_000
 }
 fn default_shell() -> String {
     "bash".to_string()
@@ -252,13 +252,16 @@ fn detect_bash(configured: &str) -> String {
     if !configured.trim().is_empty() && Path::new(configured).exists() {
         return configured.to_string();
     }
-    let candidates = [
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Users\QAQTam\AppData\Local\Programs\Niubash\winuxcmd\bin\bash.exe",
-    ];
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from(r"C:\Program Files\Git\bin\bash.exe")];
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local_app_data)
+                .join(r"Programs\Niubash\winuxcmd\bin\bash.exe"),
+        );
+    }
     for c in candidates {
-        if Path::new(c).exists() {
-            return c.to_string();
+        if c.exists() {
+            return c.to_string_lossy().to_string();
         }
     }
     "bash".to_string()
@@ -330,7 +333,7 @@ pub fn load_config(args: &CliArgs) -> Result<AppConfig, Box<dyn std::error::Erro
             client_secret: random_hex(20),
             approval_password: random_hex(6),
             enable_bash: true,
-            exec_timeout_ms: 30_000,
+            exec_timeout_ms: default_timeout(),
             public_origin: String::new(),
             tls_cert_path: String::new(),
             tls_key_path: String::new(),

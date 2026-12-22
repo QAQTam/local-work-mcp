@@ -2,12 +2,23 @@ use axum::{
     body::Bytes,
     extract::State,
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     Json,
 };
+use futures_core::Stream;
+use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 use crate::events::{EventStatus, MonitorBus};
 use crate::oauth::{get_origin, OAuthState};
@@ -17,17 +28,92 @@ pub const MCP_PROTOCOL_LATEST: &str = "2026-07-28";
 const SUPPORTED_VERSIONS: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 const SERVER_NAME: &str = "local-work";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub(crate) const SERVER_INSTRUCTIONS: &str = "When starting a new task or before reading/editing files or running shell commands, call `get_workspace` first to get the active local workspace root directory, default shell (`bash`), and top-level directory listing.";
+pub(crate) const SERVER_INSTRUCTIONS: &str = "Call `get_workspace` if you need the full top-level directory listing, active workspace root, or shell info. For long-running commands (>30s), `exec_command` safely detaches and returns an `exec_session_id` (job_id) with lossless disk logging: use `job_wait` (capped <=40s per call) to wait across 60s cloud timeouts and `job_ctl` (`list` / `logs` / `kill`) to inspect or grep full logs.";
 
 const HEADER_MCP_PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
+const HEADER_MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 const HEADER_MCP_METHOD: HeaderName = HeaderName::from_static("mcp-method");
 const HEADER_MCP_NAME: HeaderName = HeaderName::from_static("mcp-name");
+const MAX_MCP_SESSIONS: usize = 64;
+const SSE_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default, Clone)]
+pub struct McpSessionStore {
+    inner: Arc<Mutex<SessionMap>>,
+}
+
+#[derive(Default)]
+struct SessionMap {
+    versions: HashMap<String, &'static str>,
+    order: VecDeque<String>,
+}
+
+impl McpSessionStore {
+    fn new_session_id() -> String {
+        let mut buf = [0u8; 8];
+        rand::rng().fill_bytes(&mut buf);
+        format!("mcps_{}", hex::encode(buf))
+    }
+
+    pub fn upsert(&self, session_id: Option<&str>, protocol_version: &'static str) -> String {
+        let sid = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(Self::new_session_id);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.order.iter().position(|s| s == &sid) {
+            guard.order.remove(pos);
+        }
+        guard.versions.insert(sid.clone(), protocol_version);
+        guard.order.push_back(sid.clone());
+        while guard.versions.len() > MAX_MCP_SESSIONS {
+            if let Some(old) = guard.order.pop_front() {
+                guard.versions.remove(&old);
+            } else {
+                break;
+            }
+        }
+        sid
+    }
+
+    pub fn protocol_version(&self, session_id: &str) -> Option<&'static str> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .versions
+            .get(session_id)
+            .copied()
+    }
+
+    pub fn remove(&self, session_id: &str) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let existed = guard.versions.remove(session_id).is_some();
+        if let Some(pos) = guard.order.iter().position(|s| s == session_id) {
+            guard.order.remove(pos);
+        }
+        existed
+    }
+}
+
+struct UnboundedReceiverStream<T> {
+    rx: mpsc::UnboundedReceiver<T>,
+}
+
+impl<T> Stream for UnboundedReceiverStream<T> {
+    type Item = T;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
 
 #[derive(Clone)]
 pub struct McpAppState {
     pub oauth: OAuthState,
     pub bridge: QaqhBridge,
     pub bus: Arc<MonitorBus>,
+    pub sessions: McpSessionStore,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,7 +143,11 @@ fn meta_protocol_version(params: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn resolve_protocol_version(headers: &HeaderMap, req: &JsonRpcRequest) -> &'static str {
+fn resolve_protocol_version(
+    headers: &HeaderMap,
+    req: &JsonRpcRequest,
+    session_version: Option<&'static str>,
+) -> &'static str {
     let requested = meta_protocol_version(&req.params)
         .or_else(|| header_str(headers, &HEADER_MCP_PROTOCOL_VERSION))
         .or_else(|| {
@@ -74,7 +164,36 @@ fn resolve_protocol_version(headers: &HeaderMap, req: &JsonRpcRequest) -> &'stat
 
     requested
         .and_then(|v| SUPPORTED_VERSIONS.iter().copied().find(|&sup| sup == v))
+        .or(session_version)
         .unwrap_or(MCP_PROTOCOL_LATEST)
+}
+
+fn accepts_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            s.split(',')
+                .any(|part| part.trim().to_ascii_lowercase().starts_with("text/event-stream"))
+        })
+}
+
+fn with_mcp_headers(
+    mut res: Response,
+    protocol_version: &str,
+    session_id: Option<&str>,
+) -> Response {
+    if let Ok(val) = HeaderValue::from_str(protocol_version) {
+        res.headers_mut()
+            .insert(HEADER_MCP_PROTOCOL_VERSION.clone(), val);
+    }
+    if let Some(sid) = session_id {
+        if let Ok(val) = HeaderValue::from_str(sid) {
+            res.headers_mut()
+                .insert(HEADER_MCP_SESSION_ID.clone(), val);
+        }
+    }
+    res
 }
 
 fn validate_mcp_headers(headers: &HeaderMap, req: &JsonRpcRequest) -> Result<(), (i32, String)> {
@@ -200,14 +319,110 @@ pub async fn mcp_post(
             .into_response();
     }
 
-    let protocol_version = resolve_protocol_version(&headers, &req);
+    let incoming_session_id = header_str(&headers, &HEADER_MCP_SESSION_ID).map(str::to_string);
+    let session_version = incoming_session_id
+        .as_deref()
+        .and_then(|sid| app.sessions.protocol_version(sid));
+    let protocol_version = resolve_protocol_version(&headers, &req, session_version);
 
     let Some(id) = req.id else {
-        return with_protocol_header(StatusCode::ACCEPTED.into_response(), protocol_version);
+        return with_mcp_headers(
+            StatusCode::ACCEPTED.into_response(),
+            protocol_version,
+            incoming_session_id.as_deref(),
+        );
     };
+
+    if req.method == "tools/call" && accepts_event_stream(&headers) {
+        let name = req
+            .params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let args = req
+            .params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let progress_token = req
+            .params
+            .get("_meta")
+            .and_then(|m| m.get("progressToken"))
+            .cloned();
+        let session_id = incoming_session_id.clone().unwrap_or_default();
+        let bridge = app.bridge.clone();
+        let (tx, rx) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
+
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let call_fut = bridge.call_mcp_tool_in_session(&session_id, &name, args);
+            tokio::pin!(call_fut);
+            let mut ticker = tokio::time::interval(SSE_PROGRESS_INTERVAL);
+            ticker.tick().await; // consume immediate tick
+            let mut step: u64 = 0;
+
+            let outcome = loop {
+                tokio::select! {
+                    res = &mut call_fut => break res,
+                    _ = ticker.tick() => {
+                        step += 1;
+                        if let Some(ref token) = progress_token {
+                            let elapsed_s = started.elapsed().as_secs();
+                            let notif = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {
+                                    "progressToken": token,
+                                    "progress": step,
+                                    "message": format!("running `{name}` ({elapsed_s}s)...")
+                                }
+                            });
+                            if tx.send(Ok(SseEvent::default().event("message").data(notif.to_string()))).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+
+            let payload = match outcome {
+                Ok(res) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": res
+                }),
+                Err((code, message)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": code, "message": message }
+                }),
+            };
+            let _ = tx.send(Ok(SseEvent::default()
+                .event("message")
+                .data(payload.to_string())));
+        });
+
+        let sse = Sse::new(UnboundedReceiverStream { rx }).keep_alive(
+            KeepAlive::new()
+                .interval(SSE_PROGRESS_INTERVAL)
+                .text("keepalive"),
+        );
+        return with_mcp_headers(
+            sse.into_response(),
+            protocol_version,
+            incoming_session_id.as_deref(),
+        );
+    }
+
+    let mut response_session_id = incoming_session_id.clone();
 
     let result = match req.method.as_str() {
         "server/discover" => {
+            let sid = app
+                .sessions
+                .upsert(incoming_session_id.as_deref(), protocol_version);
+            response_session_id = Some(sid);
             let client_name = req
                 .params
                 .get("_meta")
@@ -241,6 +456,10 @@ pub async fn mcp_post(
             }))
         }
         "initialize" => {
+            let sid = app
+                .sessions
+                .upsert(incoming_session_id.as_deref(), protocol_version);
+            response_session_id = Some(sid);
             app.bus.push(
                 "mcp",
                 "initialize",
@@ -286,7 +505,13 @@ pub async fn mcp_post(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            app.bridge.call_mcp_tool(name, args).await
+            app.bridge
+                .call_mcp_tool_in_session(
+                    incoming_session_id.as_deref().unwrap_or(""),
+                    name,
+                    args,
+                )
+                .await
         }
         other => Err((-32601, format!("Method not found: {other}"))),
     };
@@ -305,7 +530,26 @@ pub async fn mcp_post(
         }))
         .into_response(),
     };
-    with_protocol_header(res, protocol_version)
+    with_mcp_headers(res, protocol_version, response_session_id.as_deref())
+}
+
+pub async fn mcp_delete(State(app): State<McpAppState>, headers: HeaderMap) -> Response {
+    if !app.oauth.verify_bearer(&headers) {
+        return unauthorized_response(&app.oauth, &headers);
+    }
+    if let Some(sid) = header_str(&headers, &HEADER_MCP_SESSION_ID) {
+        let ver = app
+            .sessions
+            .protocol_version(sid)
+            .unwrap_or(MCP_PROTOCOL_LATEST);
+        app.sessions.remove(sid);
+        app.bridge.drop_session(sid);
+        return with_mcp_headers(StatusCode::OK.into_response(), ver, Some(sid));
+    }
+    with_protocol_header(
+        StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        MCP_PROTOCOL_LATEST,
+    )
 }
 
 pub async fn mcp_other(State(app): State<McpAppState>, headers: HeaderMap) -> Response {
@@ -354,7 +598,12 @@ mod tests {
         let oauth = OAuthState::new(Arc::clone(&config), workspace.clone(), Arc::clone(&bus));
         oauth.insert_test_token("tok-123");
         let bridge = QaqhBridge::new(config, workspace, Arc::clone(&bus));
-        McpAppState { oauth, bridge, bus }
+        McpAppState {
+            oauth,
+            bridge,
+            bus,
+            sessions: McpSessionStore::default(),
+        }
     }
 
     fn auth_headers() -> HeaderMap {
@@ -538,14 +787,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        let img_path = root.join("probe.png");
-        let buf = image::RgbImage::from_fn(64, 48, |x, y| {
-            image::Rgb([(x * 3) as u8, (y * 4) as u8, 200])
-        });
-        image::DynamicImage::ImageRgb8(buf)
-            .save_with_format(&img_path, image::ImageFormat::Png)
-            .unwrap();
-
         let config = Arc::new(AppConfig {
             config_path: root.join(".mcp-config.json"),
             config_dir: root.clone(),
@@ -576,7 +817,12 @@ mod tests {
         let oauth = OAuthState::new(Arc::clone(&config), workspace.clone(), Arc::clone(&bus));
         oauth.insert_test_token("live-tok");
         let bridge = QaqhBridge::new(config, workspace, Arc::clone(&bus));
-        let state = McpAppState { oauth, bridge, bus };
+        let state = McpAppState {
+            oauth,
+            bridge,
+            bus,
+            sessions: McpSessionStore::default(),
+        };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -664,7 +910,7 @@ mod tests {
         assert!(r1_text.contains("\"grep_has_200\": true"));
         assert!(r1_text.contains("subcalls (8)"));
 
-        // 3. Real HTTP run_code #2: state reuse + edit + apply_patch + exec_command + read_image
+        // 3. Real HTTP run_code #2: state reuse + edit + apply_patch + exec_command
         let t2 = std::time::Instant::now();
         let r2 = http_post_mcp(
             addr,
@@ -676,7 +922,7 @@ mod tests {
                 "params": {
                     "name": "run_code",
                     "arguments": {
-                        "brief": "跨轮状态、改文件、跑命令、附带图片",
+                        "brief": "跨轮状态、改文件、跑命令",
                         "code": r#"
                             const prevCount = Array.isArray(state.summary) ? state.summary.length : 0;
                             await tools.edit({
@@ -690,7 +936,6 @@ mod tests {
                             const sh = await tools.exec_command({
                                 cmd: "echo PTC_SHELL_VERIFIED",
                             });
-                            const img = await tools.read_image({ path: "probe.png" });
                             const checkA = await tools.read({ path: "a.txt" });
                             const checkB = await tools.read({ path: "b.txt" });
                             return {
@@ -698,7 +943,6 @@ mod tests {
                                 a_updated: checkA.text.includes("999"),
                                 b_updated: checkB.text.includes("888"),
                                 shell_ok: sh.text.includes("PTC_SHELL_VERIFIED"),
-                                img_attached: img.image_attached === true,
                             };
                         "#
                     }
@@ -707,20 +951,18 @@ mod tests {
         )
         .await;
         println!(
-            "[LIVE PTC Step 3 - State + Patch + Shell + Image] {}ms -> {}",
+            "[LIVE PTC Step 3 - State + Patch + Shell] {}ms -> {}",
             t2.elapsed().as_millis(),
             r2["result"]["content"][0]["text"]
         );
         assert_eq!(r2["result"]["isError"], json!(false));
         let r2_content = r2["result"]["content"].as_array().unwrap();
-        assert_eq!(r2_content.len(), 2);
-        assert_eq!(r2_content[1]["type"], json!("image"));
+        assert_eq!(r2_content.len(), 1);
         let r2_text = r2_content[0]["text"].as_str().unwrap();
         assert!(r2_text.contains("\"prevCount\": 3"));
         assert!(r2_text.contains("\"a_updated\": true"));
         assert!(r2_text.contains("\"b_updated\": true"));
         assert!(r2_text.contains("\"shell_ok\": true"));
-        assert!(r2_text.contains("\"img_attached\": true"));
 
         // 4. Real HTTP run_code #3: ToolCallError catch & recover + TS syntax line accuracy
         let r3 = http_post_mcp(
@@ -844,5 +1086,90 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn session_id_preserves_protocol_version_sse_and_delete() {
+        let app = test_app_state();
+
+        // 1. initialize with 2025-11-25 issues Mcp-Session-Id
+        let init_body = Bytes::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25" }
+            })
+            .to_string(),
+        );
+        let (status, init_headers, _) =
+            decode_body(mcp_post(State(app.clone()), auth_headers(), init_body).await).await;
+        assert_eq!(status, StatusCode::OK);
+        let sid = init_headers
+            .get(&HEADER_MCP_SESSION_ID)
+            .and_then(|v| v.to_str().ok())
+            .expect("initialize returns Mcp-Session-Id")
+            .to_string();
+        assert!(sid.starts_with("mcps_"));
+
+        // 2. Subsequent tools/list with Mcp-Session-Id but NO MCP-Protocol-Version keeps 2025-11-25
+        let mut h2 = auth_headers();
+        h2.insert(HEADER_MCP_SESSION_ID, HeaderValue::from_str(&sid).unwrap());
+        let list_body = Bytes::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            })
+            .to_string(),
+        );
+        let (st2, res_h2, _) =
+            decode_body(mcp_post(State(app.clone()), h2.clone(), list_body).await).await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(
+            res_h2
+                .get(&HEADER_MCP_PROTOCOL_VERSION)
+                .and_then(|v| v.to_str().ok()),
+            Some("2025-11-25")
+        );
+
+        // 3. tools/call with Accept: text/event-stream returns SSE event stream
+        let mut sse_h = h2.clone();
+        sse_h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream, application/json"),
+        );
+        let call_body = Bytes::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_workspace",
+                    "arguments": { "include_entries": false },
+                    "_meta": { "progressToken": "prog-1" }
+                }
+            })
+            .to_string(),
+        );
+        let sse_res = mcp_post(State(app.clone()), sse_h, call_body).await;
+        assert_eq!(sse_res.status(), StatusCode::OK);
+        let ct = sse_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"), "got content-type: {ct}");
+        let raw_sse = String::from_utf8(
+            to_bytes(sse_res.into_body(), usize::MAX).await.unwrap().to_vec(),
+        )
+        .unwrap();
+        assert!(raw_sse.contains("event: message"), "sse body: {raw_sse}");
+        assert!(raw_sse.contains("workspace_root"), "sse body: {raw_sse}");
+
+        // 4. DELETE /mcp cleans up session
+        let del_res = mcp_delete(State(app), h2).await;
+        assert_eq!(del_res.status(), StatusCode::OK);
     }
 }

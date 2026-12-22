@@ -13,21 +13,13 @@ axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 cpui = { git = "https://github.com/DEEIX-AI/cpui.git", rev = "71c1d0e96ba4ad92c22e831e66b476cf7349f4c1", features = ["png"] }
+futures-core = "0.3"
 hex = "0.4"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-oxc_allocator = "0.160.0"
-oxc_ast = "0.160.0"
-oxc_codegen = "0.160.0"
-oxc_diagnostics = "0.160.0"
-oxc_parser = "0.160.0"
-oxc_semantic = "0.160.0"
-oxc_span = "0.160.0"
-oxc_transformer = "0.160.0"
-qaqh-protocol = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "77b0ec1407fac8f0c6fb6544cbacf526d96f2409" }
-qaqh-tool-core = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "77b0ec1407fac8f0c6fb6544cbacf526d96f2409" }
-qaqh-tools = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "77b0ec1407fac8f0c6fb6544cbacf526d96f2409" }
+qaqh-protocol = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "81364324d5ab01457504ea9eaf3202dd8453e1b1" }
+qaqh-tool-core = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "81364324d5ab01457504ea9eaf3202dd8453e1b1" }
+qaqh-tools = { git = "https://github.com/QAQTam/QAQHarness.git", rev = "81364324d5ab01457504ea9eaf3202dd8453e1b1", features = ["ptc"] }
 rand = "0.10"
-rquickjs = { version = "0.15.0", features = ["futures"] }
+regex = "1"
 rustls = { version = "0.23", features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
